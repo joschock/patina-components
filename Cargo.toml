@@ -11,13 +11,16 @@ description = "Patina components"
 repository = "https://github.com/OpenDevicePartnership/patina-components"
 
 [workspace.dependencies]
-hidparser = { version = "1" }
+hidparser = { version = "2" }
 log = { version = "0.4", default-features = false }
 mockall = { version = "0.13.0" }
 num_enum = { version = "0.7", default-features = false }
 patina = { version = "24.6.0" }
 r-efi = { version = "7", default-features = false }
 scroll = { version = "0.13", default-features = false, features = ["derive"] }
+
+[patch.crates-io]
+hidparser = { git = "https://github.com/joschock/mu_rust_hid.git", branch = "add_collection_info" }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"
