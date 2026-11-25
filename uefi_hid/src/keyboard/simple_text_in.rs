@@ -92,19 +92,18 @@ impl SimpleTextInFfi {
             return Err(to_status(error));
         }
 
-        // SAFETY: ctx was created via Box::into_raw in install and is no longer published.
-        let ctx = unsafe { Box::from_raw(ctx) };
-
-        if let Some(event) = Event::from_raw(ctx.simple_text_in.wait_for_key)
+        // SAFETY: ctx remains allocated until its event is closed.
+        let context = unsafe { &*ctx };
+        if let Some(event) = Event::from_raw(context.simple_text_in.wait_for_key)
             && let Err(error) = services.events.close_event(event)
         {
             log::error!("Failed to close simple_text_in.wait_for_key event: {:?}", error);
-            // Leak ctx so a still-live event callback doesn't use freed memory.
-            core::mem::forget(ctx);
+            // Leave ctx allocated while the event can still reference it.
             return Err(to_status(error));
         }
 
-        // ctx drops here, freeing the SimpleTextInFfi allocation.
+        // SAFETY: the protocol is uninstalled and its event is closed, so no shared accesses remain.
+        drop(unsafe { Box::from_raw(ctx) });
         Ok(())
     }
 

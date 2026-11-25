@@ -30,12 +30,7 @@
 //!
 pub mod protocol;
 use alloc::{boxed::Box, vec::Vec};
-use core::{
-    ffi::c_void,
-    ptr::NonNull,
-    slice::from_raw_parts,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use core::{ffi::c_void, ptr::NonNull, slice::from_raw_parts};
 
 #[cfg(test)]
 use mockall::automock;
@@ -91,34 +86,29 @@ pub trait HidIo {
 /// report callback can preempt the drain event at a higher TPL, only shared references are ever formed once the
 /// queue is published; all mutation goes through interior mutability.
 struct ReportQueue {
-    /// Pending report bytes, protected at TPL_NOTIFY.
-    queue: TplMutex<Vec<Vec<u8>>, Service<dyn TplServices>>,
+    state: TplMutex<ReportQueueState, Service<dyn TplServices>>,
     /// Services used for signaling the drain event.
     services: HidServices,
-    /// TPL_CALLBACK event that drains the queue and dispatches reports to the receivers. Written only before the
-    /// report callback is registered.
+}
+
+#[derive(Default)]
+struct ReportQueueState {
+    queue: Vec<Vec<u8>>,
+    /// TPL_CALLBACK event that drains the queue and dispatches reports to the receivers.
     process_queue_event: Option<Event>,
     /// Set to `true` during drop if unregister_report_callback fails. Checked by
     /// `report_callback` to bail early, preventing access to freed resources.
-    ///
-    /// Atomic because `report_callback` can preempt `drop` at a higher TPL. `Relaxed` ordering suffices: this is a
-    /// standalone one-way flag with no other state to synchronize, and boot services run on a single processor.
-    poisoned: AtomicBool,
+    poisoned: bool,
 }
 
 impl ReportQueue {
     fn new(services: HidServices) -> Self {
-        Self {
-            queue: TplMutex::new(services.tpl, Tpl::NOTIFY, Vec::new()),
-            services,
-            process_queue_event: None,
-            poisoned: AtomicBool::new(false),
-        }
+        Self { state: TplMutex::new(services.tpl, Tpl::NOTIFY, ReportQueueState::default()), services }
     }
 
     /// Removes and returns all pending reports.
     fn take_reports(&self) -> Vec<Vec<u8>> {
-        core::mem::take(&mut *self.queue.lock())
+        core::mem::take(&mut self.state.lock().queue)
     }
 }
 
@@ -238,10 +228,8 @@ impl UefiHidIo {
                 efi::Status::from(EfiError::from(error))
             })?;
 
-        // Set before the queue is published to report_callback so it can safely signal the event.
-        // SAFETY: the queue is not yet shared with report_callback, and the event has not been signaled, so no
-        // other reference to it exists.
-        unsafe { (*report_queue.as_ptr()).process_queue_event = Some(process_queue_event) };
+        // SAFETY: report_queue is valid for the event and callback lifetimes.
+        unsafe { report_queue.as_ref() }.state.lock().process_queue_event = Some(process_queue_event);
 
         // Register the HidIo callback. This also configures HidIo to start sending reports.
         // SAFETY: hid_io points to a valid protocol; callback and context are valid.
@@ -280,17 +268,18 @@ impl UefiHidIo {
         // The HidIo protocol callback signature requires *mut c_void, but this function only takes a
         // shared reference; no mutable aliasing occurs because mutation goes through the TplMutex on the queue.
         let report_queue = unsafe { (context as *const ReportQueue).as_ref() }.expect("null report_callback context");
-        if report_queue.poisoned.load(Ordering::Relaxed) {
-            return;
-        }
-        // SAFETY: report_buffer is valid for report_buffer_size bytes per HidIo protocol contract.
-        let report = unsafe { from_raw_parts(report_buffer as *const u8, report_buffer_size as usize) };
-        log::trace!("report_callback: received report, size: {:?}", report_buffer_size);
-        {
-            let mut queue = report_queue.queue.lock();
-            queue.push(report.to_vec());
-        }
-        if let Some(event) = report_queue.process_queue_event {
+        let process_queue_event = {
+            let mut state = report_queue.state.lock();
+            if state.poisoned {
+                return;
+            }
+            // SAFETY: report_buffer is valid for report_buffer_size bytes per HidIo protocol contract.
+            let report = unsafe { from_raw_parts(report_buffer as *const u8, report_buffer_size as usize) };
+            log::trace!("report_callback: received report, size: {:?}", report_buffer_size);
+            state.queue.push(report.to_vec());
+            state.process_queue_event
+        };
+        if let Some(event) = process_queue_event {
             let _ = report_queue.services.events.signal_event(event);
         }
     }
@@ -311,14 +300,15 @@ impl Drop for UefiHidIo {
             // Callback may still fire — poison the queue so report_callback becomes a no-op, and leak the queue so
             // the memory it dereferences remains valid. The receivers are owned by the event closure (not the
             // queue), so they are still released when the event is closed below.
-            report_queue.poisoned.store(true, Ordering::Relaxed);
+            report_queue.state.lock().poisoned = true;
             log::error!(
                 "Failed to unregister report callback: {unregister_status:x?}. \
                  Leaking ReportQueue to prevent use-after-free."
             );
         }
 
-        if let Some(event) = report_queue.process_queue_event {
+        let process_queue_event = report_queue.state.lock().process_queue_event.take();
+        if let Some(event) = process_queue_event {
             let _ = self.services.events.close_event(event);
         }
         Self::close_hid_io(self.services, self.agent, self.controller);
@@ -370,8 +360,8 @@ mod test {
 
     /// Builds a UefiHidIo directly around the given protocol, bypassing `new`.
     fn make_hid_device(services: HidServices, hid_io: *const HidIoProtocol) -> UefiHidIo {
-        let mut report_queue = Box::new(ReportQueue::new(services));
-        report_queue.process_queue_event = Some(crate::test_stubs::test_event(0xE0E));
+        let report_queue = Box::new(ReportQueue::new(services));
+        report_queue.state.lock().process_queue_event = Some(crate::test_stubs::test_event(0xE0E));
         UefiHidIo {
             hid_io,
             services,
@@ -610,13 +600,40 @@ mod test {
         let device = make_hid_device(services, mock_hid_io_protocol());
         // SAFETY: report_queue is valid for the device's lifetime.
         let report_queue = unsafe { device.report_queue.as_ref() };
-        report_queue.poisoned.store(true, Ordering::Relaxed);
+        report_queue.state.lock().poisoned = true;
         let report_data = [0x1u8];
         // SAFETY: test-only call with valid report data and context.
         unsafe {
             UefiHidIo::report_callback(1, report_data.as_ptr() as *mut c_void, device.report_queue.as_ptr().cast())
         };
-        assert!(report_queue.queue.lock().is_empty());
+        assert!(report_queue.state.lock().queue.is_empty());
+    }
+
+    #[test]
+    fn report_event_can_reenter_shared_queue() {
+        use alloc::rc::Rc;
+        use core::cell::Cell;
+
+        let context = Rc::new(Cell::new(core::ptr::null::<ReportQueue>()));
+        let observed = context.clone();
+        let services = mock_services(move |protocols, events, _| {
+            protocols.expect_close_interface().returning(|_, _, _, _| Ok(()));
+            events.expect_signal_event().times(1).returning_st(move |_| {
+                // SAFETY: context is set to the live device queue before report delivery.
+                let queue = unsafe { &*observed.get() };
+                assert_eq!(queue.take_reports(), vec![vec![0x01, 0x02]]);
+                Ok(())
+            });
+        });
+        let device = make_hid_device(services, mock_hid_io_protocol());
+        context.set(device.report_queue.as_ptr());
+        let mut report = [0x01u8, 0x02];
+        // SAFETY: report and queue are live throughout this synchronous callback.
+        unsafe {
+            UefiHidIo::report_callback(2, report.as_mut_ptr().cast(), device.report_queue.as_ptr().cast());
+        }
+        // SAFETY: report_queue remains live until device is dropped.
+        assert!(unsafe { device.report_queue.as_ref() }.state.lock().queue.is_empty());
     }
 
     #[test]

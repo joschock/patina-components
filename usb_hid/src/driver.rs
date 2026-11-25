@@ -17,10 +17,11 @@ use patina::{
             handle::Handle,
             protocol::{OpenAttributes, ProtocolError, ProtocolPtr, ProtocolServices},
             timer_event::{TimerEventServices, TimerEventServicesExt, TimerType, Tpl},
+            tpl::TplServices,
         },
     },
     error::EfiError,
-    uefi::device_path::walker::BorrowedDevicePathWalker,
+    uefi::{device_path::walker::BorrowedDevicePathWalker, tpl_mutex::TplMutex},
     vendor_protocols::hid_io,
 };
 use r_efi::{efi, efi::protocols::usb_io};
@@ -32,6 +33,7 @@ pub struct UsbHidDriver {
     protocols: Service<dyn ProtocolServices>,
     events: Service<dyn EventServices>,
     timers: Service<dyn TimerEventServices>,
+    tpl: Service<dyn TplServices>,
 }
 
 impl UsbHidDriver {
@@ -40,8 +42,9 @@ impl UsbHidDriver {
         protocols: Service<dyn ProtocolServices>,
         events: Service<dyn EventServices>,
         timers: Service<dyn TimerEventServices>,
+        tpl: Service<dyn TplServices>,
     ) -> Self {
-        Self { protocols, events, timers }
+        Self { protocols, events, timers, tpl }
     }
 
     fn close_usb_io(&self, agent: Handle, controller: Handle) {
@@ -137,9 +140,12 @@ impl DriverBinding for UsbHidDriver {
             hid_io: hid_io_impl::new_hid_io_protocol(),
             usb_io: usb_io_ptr,
             descriptors,
-            report_callback: crate::device::ReportCallbackState::default(),
             timer_services: self.timers,
-            recovery_event: None,
+            state: TplMutex::new(
+                self.tpl,
+                patina::uefi::boot_services::tpl::Tpl::NOTIFY,
+                crate::device::UsbHidState::default(),
+            ),
         }));
 
         // Recovery timer for delayed re-submission on transfer errors. It runs at TPL_CALLBACK, below the
@@ -158,8 +164,8 @@ impl DriverBinding for UsbHidDriver {
                 return Err(event_to_protocol_error(error));
             }
         };
-        // SAFETY: device_ptr is valid and not yet shared.
-        unsafe { (*device_ptr).recovery_event = Some(recovery_event) };
+        // SAFETY: device_ptr is valid; mutation is protected even once callbacks can access it.
+        unsafe { &*device_ptr }.state.lock().recovery_event = Some(recovery_event);
 
         // hid_io is the first field in #[repr(C)] UsbHidDevice, so device_ptr is also the HidIo interface pointer.
         let interface = ProtocolPtr::from_raw(device_ptr.cast()).ok_or(ProtocolError::InvalidParameter)?;
@@ -182,13 +188,14 @@ impl DriverBinding for UsbHidDriver {
         let hid_ptr = self.protocols.interface_on_handle(controller, hid_io::HID_IO_PROTOCOL_GUID)?;
         let device = UsbHidDevice::from_hid_io_protocol(hid_ptr.as_raw() as *const hid_io::HidIoProtocol);
         // SAFETY: the protocol was installed by start and points to the hid_io field of a UsbHidDevice.
-        let device_ref = unsafe { &mut *device };
+        let device_ref = unsafe { &*device };
 
         // Shutdown async transfers first so that no further interrupt callbacks can
         // fire and attempt to arm the recovery timer after it is closed.
         let _ = interrupt_transfers::shutdown_async_interrupt_input_transfers(device_ref);
 
-        if let Some(event) = device_ref.recovery_event.take() {
+        let recovery_event = device_ref.state.lock().recovery_event.take();
+        if let Some(event) = recovery_event {
             let _ = self.timers.set_timer(event, TimerType::Cancel);
             let _ = self.events.close_event(event);
         }
@@ -247,6 +254,7 @@ mod test {
             Service::mock(Box::new(protocols)),
             Service::mock(Box::new(MockEventServices::new())),
             Service::mock(Box::new(MockTimerEventServices::new())),
+            crate::test_stubs::mock_tpl_services(),
         )
     }
 

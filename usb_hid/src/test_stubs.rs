@@ -10,7 +10,19 @@
 
 use core::ffi::c_void;
 
+use alloc::boxed::Box;
+use patina::component::service::{
+    Service,
+    uefi_services::tpl::{MockTplServices, PreviousTpl, Tpl, TplServices},
+};
 use r_efi::{efi, efi::protocols::usb_io};
+
+pub(crate) fn mock_tpl_services() -> Service<dyn TplServices> {
+    let mut tpl = MockTplServices::new();
+    tpl.expect_raise_tpl().withf(|tpl| *tpl == Tpl::Notify).returning(|_| PreviousTpl::from_raw(4));
+    tpl.expect_restore_tpl().returning(|_| ());
+    Service::mock(Box::new(tpl))
+}
 
 /// Creates a stub USB IO protocol with panicking function pointers.
 ///

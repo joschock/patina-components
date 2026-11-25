@@ -46,7 +46,7 @@ unsafe extern "efiapi" fn hid_get_report_descriptor(
     }
 
     // SAFETY: this points to the hid_io field of a valid UsbHidDevice.
-    let device = unsafe { &mut *UsbHidDevice::from_hid_io_protocol(this) };
+    let device = unsafe { &*UsbHidDevice::from_hid_io_protocol(this) };
 
     if device.descriptors.report_descriptor.is_empty() {
         return efi::Status::NOT_FOUND;
@@ -180,19 +180,20 @@ unsafe extern "efiapi" fn hid_register_report_callback(
     }
 
     // SAFETY: this points to the hid_io field of a valid UsbHidDevice.
-    let device = unsafe { &mut *UsbHidDevice::from_hid_io_protocol(this) };
-
-    if device.report_callback.callback.is_some() {
-        return efi::Status::ALREADY_STARTED;
+    let device = unsafe { &*UsbHidDevice::from_hid_io_protocol(this) };
+    {
+        let mut state = device.state.lock();
+        if state.report_callback.callback.is_some() {
+            return efi::Status::ALREADY_STARTED;
+        }
+        state.report_callback.callback = callback;
+        state.report_callback.context = context;
     }
-
-    device.report_callback.callback = callback;
-    device.report_callback.context = context;
 
     match interrupt_transfers::initiate_async_interrupt_input_transfers(device) {
         Ok(()) => efi::Status::SUCCESS,
         Err(status) => {
-            device.report_callback.callback = None;
+            device.state.lock().report_callback = crate::device::ReportCallbackState::default();
             status
         }
     }
@@ -217,15 +218,16 @@ unsafe extern "efiapi" fn hid_unregister_report_callback(
     };
 
     // SAFETY: this points to the hid_io field of a valid UsbHidDevice.
-    let device = unsafe { &mut *UsbHidDevice::from_hid_io_protocol(this) };
-
-    let Some(registered) = device.report_callback.callback else {
-        return efi::Status::NOT_STARTED;
-    };
-
-    // Verify the callback matches the registered one.
-    if !core::ptr::fn_addr_eq(registered, callback) {
-        return efi::Status::NOT_STARTED;
+    let device = unsafe { &*UsbHidDevice::from_hid_io_protocol(this) };
+    {
+        let mut state = device.state.lock();
+        let Some(registered) = state.report_callback.callback else {
+            return efi::Status::NOT_STARTED;
+        };
+        if !core::ptr::fn_addr_eq(registered, callback) {
+            return efi::Status::NOT_STARTED;
+        }
+        state.report_callback = crate::device::ReportCallbackState::default();
     }
 
     match interrupt_transfers::shutdown_async_interrupt_input_transfers(device) {
@@ -234,8 +236,6 @@ unsafe extern "efiapi" fn hid_unregister_report_callback(
             log::error!("USB HID: error shutting down transfers during unregister: {status:x?}");
         }
     }
-
-    device.report_callback.callback = None;
 
     efi::Status::SUCCESS
 }
@@ -249,7 +249,7 @@ mod test {
     use r_efi::efi::protocols::usb_io;
 
     use crate::{
-        device::{ReportCallbackState, UsbHidDescriptors, UsbHidDevice},
+        device::{UsbHidDescriptors, UsbHidDevice, UsbHidState},
         usb_hid_defs::{empty_usb_endpoint_descriptor, empty_usb_interface_descriptor},
     };
 
@@ -342,9 +342,12 @@ mod test {
                 },
                 report_descriptor,
             },
-            report_callback: ReportCallbackState::default(),
             timer_services: noop_timer_services(),
-            recovery_event: None,
+            state: patina::uefi::tpl_mutex::TplMutex::new(
+                crate::test_stubs::mock_tpl_services(),
+                patina::uefi::boot_services::tpl::Tpl::NOTIFY,
+                UsbHidState::default(),
+            ),
         })
     }
 
@@ -698,7 +701,7 @@ mod test {
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_register_report_callback(hid_io_ptr, Some(test_callback), core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::SUCCESS);
-        assert!(device.report_callback.callback.is_some());
+        assert!(device.state.lock().report_callback.callback.is_some());
         core::mem::forget(device);
     }
 
@@ -726,7 +729,7 @@ mod test {
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_register_report_callback(hid_io_ptr, Some(test_callback), core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::DEVICE_ERROR);
-        assert!(device.report_callback.callback.is_none());
+        assert!(device.state.lock().report_callback.callback.is_none());
         core::mem::forget(device);
     }
 
@@ -762,7 +765,7 @@ mod test {
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_unregister_report_callback(hid_io_ptr, Some(other_callback)) };
         assert_eq!(status, efi::Status::NOT_STARTED);
-        assert!(device.report_callback.callback.is_some());
+        assert!(device.state.lock().report_callback.callback.is_some());
         core::mem::forget(device);
     }
 
@@ -777,7 +780,7 @@ mod test {
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_unregister_report_callback(hid_io_ptr, Some(test_callback)) };
         assert_eq!(status, efi::Status::SUCCESS);
-        assert!(device.report_callback.callback.is_none());
+        assert!(device.state.lock().report_callback.callback.is_none());
         core::mem::forget(device);
     }
 }

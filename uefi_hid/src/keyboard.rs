@@ -594,7 +594,7 @@ impl KeyboardHidHandler {
         };
 
         // SAFETY: Dereferencing the protocol pointer returned from locate_protocol; null handled by the else branch.
-        let Some(hii_database_protocol) = (unsafe { hii_database_protocol_ptr.as_mut() }) else {
+        let Some(hii_database_protocol) = (unsafe { hii_database_protocol_ptr.as_ref() }) else {
             log::error!("keyboard::install_default_layout: locate_protocol returned null pointer.");
             return Err(efi::Status::NOT_FOUND);
         };
@@ -805,7 +805,7 @@ impl KeyboardHidHandler {
         };
 
         // SAFETY: Dereferencing the protocol pointer returned from locate_protocol; null handled by the else branch.
-        let Some(hii_database_protocol) = (unsafe { hii_database_protocol_ptr.as_mut() }) else {
+        let Some(hii_database_protocol) = (unsafe { hii_database_protocol_ptr.as_ref() }) else {
             log::error!("on_layout_update: locate_protocol returned null pointer.");
             return;
         };

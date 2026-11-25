@@ -14,8 +14,9 @@ use r_efi::efi::protocols::usb_io;
 use patina::{
     component::service::{
         Service,
-        uefi_services::{event::Event, timer_event::TimerEventServices},
+        uefi_services::{event::Event, timer_event::TimerEventServices, tpl::TplServices},
     },
+    uefi::tpl_mutex::TplMutex,
     vendor_protocols::hid_io::{HidIoProtocol, HidIoReportCallback},
 };
 
@@ -28,10 +29,18 @@ pub struct UsbHidDescriptors {
 }
 
 /// Registered callback state for asynchronous input report notifications.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct ReportCallbackState {
     pub callback: Option<HidIoReportCallback>,
     pub context: *mut c_void,
+}
+
+/// Mutable state shared by protocol entry points and interrupt/recovery callbacks.
+#[derive(Default)]
+pub(crate) struct UsbHidState {
+    pub(crate) report_callback: ReportCallbackState,
+    /// Armed on transfer errors to re-submit the interrupt transfer after a delay.
+    pub(crate) recovery_event: Option<Event>,
 }
 
 /// Per-device context for a USB HID device managed by this driver.
@@ -39,6 +48,9 @@ pub struct ReportCallbackState {
 /// Allocated on the heap during driver binding `start` and freed during
 /// driver binding `stop`. The `hid_io` field is installed as a protocol
 /// interface on the controller handle.
+///
+/// Published accesses only form shared references. State guards must be released
+/// before USB operations or report callbacks, which can re-enter the device.
 #[repr(C)]
 pub struct UsbHidDevice {
     // Note: a direct cast is used to recover the UsbHidDevice pointer from the HidIoProtocol pointer, so hid_io must be
@@ -46,12 +58,10 @@ pub struct UsbHidDevice {
     pub hid_io: HidIoProtocol,
     pub usb_io: *mut usb_io::Protocol,
     pub descriptors: UsbHidDescriptors,
-    pub report_callback: ReportCallbackState,
     /// Timer event services used to arm the delayed error recovery timer.
     pub(crate) timer_services: Service<dyn TimerEventServices>,
-    /// Timer event armed by the interrupt callback on transfer errors. The event's
-    /// notify function re-submits the async interrupt transfer after a delay.
-    pub(crate) recovery_event: Option<Event>,
+    /// All published accesses use shared references; mutable state is protected at TPL_NOTIFY.
+    pub(crate) state: TplMutex<UsbHidState, Service<dyn TplServices>>,
 }
 
 impl UsbHidDevice {
@@ -84,9 +94,12 @@ mod test {
                 int_in_endpoint_descriptor: crate::usb_hid_defs::empty_usb_endpoint_descriptor(),
                 report_descriptor: Vec::new(),
             },
-            report_callback: ReportCallbackState::default(),
             timer_services: Service::mock(Box::new(MockTimerEventServices::new())),
-            recovery_event: None,
+            state: TplMutex::new(
+                crate::test_stubs::mock_tpl_services(),
+                patina::uefi::boot_services::tpl::Tpl::NOTIFY,
+                UsbHidState::default(),
+            ),
         });
 
         let hid_io_ptr = &device.hid_io as *const HidIoProtocol;

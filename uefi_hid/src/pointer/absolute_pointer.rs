@@ -151,19 +151,18 @@ impl AbsolutePointerFfi {
             return Err(to_status(error));
         }
 
-        // SAFETY: pointer_ctx was created via Box::into_raw in install and is no longer published.
-        let pointer_ctx = unsafe { Box::from_raw(pointer_ctx) };
-
-        if let Some(event) = Event::from_raw(pointer_ctx.absolute_pointer.wait_for_input)
+        // SAFETY: pointer_ctx remains allocated until its event is closed.
+        let context = unsafe { &*pointer_ctx };
+        if let Some(event) = Event::from_raw(context.absolute_pointer.wait_for_input)
             && let Err(error) = services.events.close_event(event)
         {
             log::error!("Failed to close absolute_pointer.wait_for_input event: {:?}", error);
-            // Leak pointer_ctx so a still-live event callback doesn't use freed memory.
-            core::mem::forget(pointer_ctx);
+            // Leave pointer_ctx allocated while the event can still reference it.
             return Err(to_status(error));
         }
 
-        // pointer_ctx drops here, freeing the mode allocation via AbsolutePointerFfi::Drop.
+        // SAFETY: the protocol is uninstalled and its event is closed, so no shared accesses remain.
+        drop(unsafe { Box::from_raw(pointer_ctx) });
         Ok(())
     }
 
