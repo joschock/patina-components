@@ -3,7 +3,7 @@
 ## Overview
 
 This Patina component provides Human Interface Device (HID) support for UEFI. It consumes the
-[HidIo](https://github.com/microsoft/mu_plus/blob/release/202502/HidPkg/Include/Protocol/HidIo.h) protocol and
+[HidIo](https://docs.rs/patina/latest/patina/vendor_protocols/hid_io/struct.HidIoProtocol.html) protocol and
 produces standard UEFI input protocols for keyboard and pointer HID devices:
 
 - **SimpleTextInput** (`EFI_SIMPLE_TEXT_INPUT_PROTOCOL`)

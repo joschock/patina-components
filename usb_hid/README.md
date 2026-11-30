@@ -4,7 +4,7 @@
 
 This Patina component provides USB Human Interface Device support for UEFI by consuming the
 `EFI_USB_IO_PROTOCOL` on USB HID device controllers and producing the
-[HidIo](https://github.com/microsoft/mu_plus/blob/release/202502/HidPkg/Include/Protocol/HidIo.h) protocol for
+[HidIo](https://docs.rs/patina/latest/patina/vendor_protocols/hid_io/struct.HidIoProtocol.html) protocol for
 each managed device.
 
 The HidIo protocol is then consumed by downstream components (e.g. `uefi_hid`) to provide keyboard, pointer, and
