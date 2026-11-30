@@ -37,6 +37,7 @@ use patina::{
     component::service::{
         Service,
         uefi_services::{
+            controller_driver::ControllerStateRef,
             event::{Event, EventServicesExt, Tpl as ServiceTpl},
             handle::Handle,
             timer_event::{TimerEventServicesExt, TimerType},
@@ -407,8 +408,9 @@ impl KeyboardProcessor {
 pub(crate) struct KeyboardState {
     processor: KeyboardProcessor,
     pub(crate) key_queue: key_queue::KeyQueue,
-    simple_text_in: *mut simple_text_in::SimpleTextInFfi,
-    simple_text_in_ex: *mut simple_text_in_ex::SimpleTextInExFfi,
+    simple_text_in: Option<NonNull<simple_text_in::SimpleTextInFfi>>,
+    simple_text_in_ex: Option<NonNull<simple_text_in_ex::SimpleTextInExFfi>>,
+    wait_for_key_ex_event: Option<Event>,
     key_notify_event: Option<Event>,
     layout_change_event: Option<Event>,
     repeat_timer_event: Option<Event>,
@@ -419,8 +421,9 @@ impl KeyboardState {
         Self {
             processor,
             key_queue: key_queue::KeyQueue::default(),
-            simple_text_in: ptr::null_mut(),
-            simple_text_in_ex: ptr::null_mut(),
+            simple_text_in: None,
+            simple_text_in_ex: None,
+            wait_for_key_ex_event: None,
             key_notify_event: None,
             layout_change_event: None,
             repeat_timer_event: None,
@@ -430,7 +433,7 @@ impl KeyboardState {
 
 /// Keyboard HID handler that processes reports and produces UEFI SimpleTextIn keystrokes.
 ///
-/// Once leaked by [`KeyboardReceiver::new`], the handler is only ever accessed through shared references: event
+/// Once allocated by [`KeyboardHidHandler::new`], the handler is only ever accessed through shared references: event
 /// callbacks, protocol entry points, and report delivery can preempt one another at different TPLs, so none of them
 /// may hold `&mut`. All mutable state lives behind one `TplMutex` locked at TPL_NOTIFY, the highest TPL of any
 /// callback here.
@@ -439,35 +442,30 @@ impl KeyboardState {
 /// lower TPL: protocol uninstall, HII database calls, device I/O, and key notify functions.
 pub struct KeyboardHidHandler {
     services: HidServices,
-    controller: Option<Handle>,
-    hid_io: Option<*const dyn HidIo>,
     pub(crate) state: TplMutex<KeyboardState, Service<dyn TplServices>>,
-    // Root pointer to this handler, written once at allocation in `KeyboardReceiver::new`. Protocol contexts and
-    // event closures store copies of it, so they share its provenance. Invariant: when `Some`, it points to this same
-    // leaked handler, which is not freed while any event or protocol holding a copy is still installed.
-    root: Option<NonNull<KeyboardHidHandler>>,
+}
+
+fn with_keyboard<R>(
+    controller: ControllerStateRef<crate::hid::HidDriver>,
+    operation: impl FnOnce(&KeyboardHidHandler) -> R,
+) -> Result<R, efi::Status> {
+    controller
+        .with_shared(|state| state.receiver::<KeyboardHidHandler>().map(operation))
+        .map_err(to_status)?
+        .ok_or(efi::Status::DEVICE_ERROR)
 }
 
 impl KeyboardHidHandler {
-    // Returns the root pointer for storage in protocol contexts and event closures.
-    fn root(&self) -> Result<NonNull<Self>, efi::Status> {
-        self.root.ok_or_else(|| {
-            log::error!("KeyboardHidHandler: root pointer not set; handler was not created by KeyboardReceiver::new");
-            efi::Status::NOT_READY
-        })
-    }
-
     // Installs SimpleTextIn and SimpleTextInEx protocol interfaces. Each is recorded as soon as it is installed, so
     // a later failure leaves it for `teardown` to release.
-    fn install_protocol_interfaces(&self, controller: Handle) -> Result<(), efi::Status> {
-        let root = self.root()?.as_ptr().cast_const();
-        let sti = simple_text_in::SimpleTextInFfi::install(self.services, controller, root)?;
-        self.state.lock().simple_text_in = sti;
-        let (sti_ex, key_notify_event) =
-            simple_text_in_ex::SimpleTextInExFfi::install(self.services, controller, root)?;
-        let mut state = self.state.lock();
-        state.simple_text_in_ex = sti_ex;
-        state.key_notify_event = Some(key_notify_event);
+    fn install_protocol_interfaces(
+        &self,
+        controller: ControllerStateRef<crate::hid::HidDriver>,
+    ) -> Result<(), efi::Status> {
+        let sti = simple_text_in::SimpleTextInFfi::install(self.services, controller, self)?;
+        self.state.lock().simple_text_in = Some(sti);
+        let sti_ex = simple_text_in_ex::SimpleTextInExFfi::install(self.services, controller, self)?;
+        self.state.lock().simple_text_in_ex = Some(sti_ex);
         Ok(())
     }
 
@@ -475,49 +473,65 @@ impl KeyboardHidHandler {
     // An interface that fails to uninstall stays recorded.
     //
     // Each interface is taken out of the state before uninstalling, since the lock cannot be held across the uninstall.
-    fn uninstall_protocol_interfaces(&self) -> Result<(), efi::Status> {
-        let Some(controller) = self.controller else {
-            return Ok(());
-        };
+    fn uninstall_protocol_interfaces(&self, controller: Handle) -> Result<(), efi::Status> {
         let mut result = Ok(());
-        let sti = core::mem::replace(&mut self.state.lock().simple_text_in, ptr::null_mut());
-        if !sti.is_null()
+        let sti = self.state.lock().simple_text_in.take();
+        if let Some(sti) = sti
             && let Err(status) = simple_text_in::SimpleTextInFfi::uninstall(self.services, controller, sti)
         {
             log::error!("Failed to uninstall simple_text_in: {:?}", status);
-            self.state.lock().simple_text_in = sti;
+            self.state.lock().simple_text_in = Some(sti);
             result = Err(status);
         }
-        // The key notify event's callback uses the context, so it is closed along with it.
-        let (sti_ex, key_notify_event) = {
-            let mut state = self.state.lock();
-            (core::mem::replace(&mut state.simple_text_in_ex, ptr::null_mut()), state.key_notify_event.take())
-        };
-        if !sti_ex.is_null()
-            && let Err(status) =
-                simple_text_in_ex::SimpleTextInExFfi::uninstall(self.services, controller, sti_ex, key_notify_event)
+        let sti_ex = self.state.lock().simple_text_in_ex.take();
+        if let Some(sti_ex) = sti_ex
+            && let Err(status) = simple_text_in_ex::SimpleTextInExFfi::uninstall(self.services, controller, sti_ex)
         {
             log::error!("Failed to uninstall simple_text_in_ex: {:?}", status);
+            self.state.lock().simple_text_in_ex = Some(sti_ex);
+            return result.and(Err(status));
+        }
+        result.and(self.uninstall_simple_text_in_ex_events())
+    }
+
+    // Event callbacks retain only the controller reference, so cleanup does not need a live FFI context.
+    fn uninstall_simple_text_in_ex_events(&self) -> Result<(), efi::Status> {
+        let (wait_for_key_ex_event, key_notify_event) = {
             let mut state = self.state.lock();
-            state.simple_text_in_ex = sti_ex;
-            state.key_notify_event = key_notify_event;
-            result = result.and(Err(status));
+            (state.wait_for_key_ex_event.take(), state.key_notify_event.take())
+        };
+        let mut result = Ok(());
+        if let Some(event) = wait_for_key_ex_event
+            && let Err(error) = self.services.events.close_event(event)
+        {
+            log::error!("Failed to close wait_for_key_ex event: {:?}", error);
+            self.state.lock().wait_for_key_ex_event = Some(event);
+            result = Err(to_status(error));
+        }
+        if let Some(event) = key_notify_event
+            && let Err(error) = self.services.events.close_event(event)
+        {
+            log::error!("Failed to close key_notify_event: {:?}", error);
+            self.state.lock().key_notify_event = Some(event);
+            result = result.and(Err(to_status(error)));
         }
         result
     }
 
     // Creates and registers the keyboard layout change event.
-    fn install_layout_change_event(&self) -> Result<(), efi::Status> {
-        let root = self.root()?;
+    fn install_layout_change_event(
+        &self,
+        controller: ControllerStateRef<crate::hid::HidDriver>,
+    ) -> Result<(), efi::Status> {
         let event = self
             .services
             .events
             .on_event_group(
                 protocols::hii_database::SET_KEYBOARD_LAYOUT_EVENT_GUID.into(),
                 ServiceTpl::Notify,
-                // SAFETY: by the `root` invariant, the handler outlives this event, and it is only accessed through
-                // shared references.
-                move || unsafe { root.as_ref() }.on_layout_update(),
+                move || {
+                    let _ = with_keyboard(controller, Self::on_layout_update);
+                },
             )
             .map_err(to_status)?;
         self.state.lock().layout_change_event = Some(event);
@@ -536,22 +550,19 @@ impl KeyboardHidHandler {
     }
 
     // Creates the repeat key timer event used for keystroke repeat when a key is held.
-    fn install_repeat_timer(&self) -> Result<(), efi::Status> {
-        let root = self.root()?;
+    fn install_repeat_timer(&self, controller: ControllerStateRef<crate::hid::HidDriver>) -> Result<(), efi::Status> {
         let event = self
             .services
             .timers
-            .on_timer_event(
-                ServiceTpl::Notify,
-                // SAFETY: as in `install_layout_change_event`.
-                move || unsafe { root.as_ref() }.on_repeat_timer(),
-            )
+            .on_timer_event(ServiceTpl::Notify, move || {
+                let _ = with_keyboard(controller, Self::on_repeat_timer);
+            })
             .map_err(to_status)?;
         self.state.lock().repeat_timer_event = Some(event);
         Ok(())
     }
 
-    // Cancels and closes the repeat timer event.
+    // Closing the repeat timer event also stops its timer.
     fn uninstall_repeat_timer(&self) -> Result<(), efi::Status> {
         let repeat_timer_event = {
             let mut state = self.state.lock();
@@ -559,10 +570,6 @@ impl KeyboardHidHandler {
             state.repeat_timer_event
         };
         if let Some(repeat_timer_event) = repeat_timer_event {
-            if let Err(error) = self.services.timers.set_timer(repeat_timer_event, TimerType::Cancel) {
-                log::error!("Failed to cancel repeat_timer: {:?}", error);
-                return Err(to_status(error));
-            }
             if let Err(error) = self.services.events.close_event(repeat_timer_event) {
                 log::error!("Failed to close repeat_timer event: {:?}", error);
                 return Err(to_status(error));
@@ -633,9 +640,12 @@ impl KeyboardHidHandler {
     // Registers for layout changes and picks up any layout already in the HII database. Returns whether a default
     // layout still needs to be installed. That install signals the layout change event, so the caller must do it
     // without holding a borrow of the handler (see `install_default_layout`).
-    fn initialize_keyboard_layout(&self) -> Result<bool, efi::Status> {
+    fn initialize_keyboard_layout(
+        &self,
+        controller: ControllerStateRef<crate::hid::HidDriver>,
+    ) -> Result<bool, efi::Status> {
         log::trace!("initialize_keyboard_layout: setting up keyboard layout");
-        self.install_layout_change_event()?;
+        self.install_layout_change_event(controller)?;
 
         // Fake signal event to pick up any existing layout.
         self.on_layout_update();
@@ -690,7 +700,7 @@ impl KeyboardHidHandler {
     }
 
     /// Sets the keyboard toggle state and sends updated LED reports to the device.
-    pub fn set_key_toggle_state(&self, toggle_state: u8) {
+    pub fn set_key_toggle_state(&self, toggle_state: u8, hid_io: &dyn HidIo) {
         let output_reports = {
             let state = &mut *self.state.lock();
             state.key_queue.set_key_toggle_state(toggle_state);
@@ -701,12 +711,8 @@ impl KeyboardHidHandler {
             state.processor.led_state = current_leds;
             state.processor.build_led_output_reports()
         };
-        if let Some(hid_io_ptr) = self.hid_io {
-            // SAFETY: hid_io is valid for the device lifetime, set during construction.
-            let hid_io = unsafe { &*hid_io_ptr };
-            if let Err(e) = self.send_output_reports(hid_io, output_reports) {
-                log::error!("set_key_toggle_state: failed to send LED reports: {:?}", e);
-            }
+        if let Err(e) = self.send_output_reports(hid_io, output_reports) {
+            log::error!("set_key_toggle_state: failed to send LED reports: {:?}", e);
         }
     }
 
@@ -735,22 +741,6 @@ impl KeyboardHidHandler {
         state.processor.pending_callbacks(&mut state.key_queue)
     }
 
-    /// Returns the controller associated with this KeyboardHidHandler.
-    pub fn controller(&self) -> Option<Handle> {
-        self.controller
-    }
-
-    #[cfg(test)]
-    pub fn new_for_test(services: HidServices) -> Self {
-        Self {
-            services,
-            controller: None,
-            hid_io: None,
-            state: TplMutex::new(services.tpl, Tpl::NOTIFY, KeyboardState::new(KeyboardProcessor::new())),
-            root: None,
-        }
-    }
-
     #[cfg(test)]
     pub fn set_layout(&self, layout: Option<layout::HiiKeyboardLayout>) {
         self.state.lock().key_queue.set_layout(layout)
@@ -774,23 +764,20 @@ impl KeyboardHidHandler {
     // Handles the repeat timer event. When a repeatable key is held, this fires after the initial
     // delay (and then at the repeat rate) to re-enqueue the held key into the key queue.
     fn on_repeat_timer(&self) {
-        let state = &mut *self.state.lock();
-        let Some(repeat_usage) = state.processor.repeat_key else {
-            return;
+        let (key_notify_event, repeat_timer_event) = {
+            let mut state = self.state.lock();
+            let Some(repeat_usage) = state.processor.repeat_key else {
+                return;
+            };
+            state.key_queue.keystroke(repeat_usage, key_queue::KeyAction::KeyDown);
+            (state.key_notify_event.filter(|_| state.key_queue.peek_notify_key().is_some()), state.repeat_timer_event)
         };
-
-        // Re-process the held key as a new KeyDown event. This picks up the current modifier/toggle state.
-        state.key_queue.keystroke(repeat_usage, key_queue::KeyAction::KeyDown);
-
-        // Signal key notify event if the repeated keystroke matched a registered callback.
-        if state.key_queue.peek_notify_key().is_some()
-            && let Some(key_notify_event) = state.key_notify_event
-        {
+        if let Some(key_notify_event) = key_notify_event {
             let _ = self.services.events.signal_event(key_notify_event);
         }
 
         // Re-arm the timer at the repeat rate for the next repeat.
-        if let Some(repeat_timer_event) = state.repeat_timer_event
+        if let Some(repeat_timer_event) = repeat_timer_event
             && let Err(error) = self.services.timers.set_timer(repeat_timer_event, TimerType::Relative(REPEAT_KEY_RATE))
         {
             log::error!("on_repeat_timer: failed to re-arm repeat timer: {:?}", error);
@@ -993,104 +980,65 @@ impl KeyboardHidHandler {
     }
 }
 
-/// Owner of a leaked [`KeyboardHidHandler`].
-///
-/// Protocol contexts and event closures hold copies of the handler's root pointer. Owning it through a raw pointer
-/// (rather than a `Box`) keeps report delivery from invalidating those copies; every access, here and in callbacks, is
-/// a shared reference derived from the same root.
-pub struct KeyboardReceiver(NonNull<KeyboardHidHandler>);
-
-impl KeyboardReceiver {
+impl KeyboardHidHandler {
     /// Creates a fully initialized Keyboard HID handler for the given controller.
     ///
-    /// The handler is leaked at allocation and owned by the returned receiver. Its root pointer is stored in the
-    /// handler, and protocol contexts and event closures copy it rather than deriving pointers from a borrow.
-    pub fn new(services: HidServices, controller: Handle, hid_io: &dyn HidIo) -> Result<Self, efi::Status> {
+    /// The returned Box is stored in controller state; callbacks resolve it through that state.
+    pub(crate) fn new(
+        services: HidServices,
+        controller: Handle,
+        hid_io: &dyn HidIo,
+        controller_ref: ControllerStateRef<crate::hid::HidDriver>,
+    ) -> Result<Box<Self>, efi::Status> {
         let mut processor = KeyboardProcessor::new();
         let descriptor = hid_io.get_report_descriptor()?;
         processor.process_descriptor(descriptor)?;
 
-        // Allocate first so the root pointer can be stored in the handler as it is initialized. All later accesses,
-        // including the protocol contexts and event closures, derive from this one pointer.
-        let root = NonNull::new(Box::into_raw(Box::<KeyboardHidHandler>::new_uninit()).cast::<KeyboardHidHandler>())
-            .expect("Box pointers are non-null");
-        // SAFETY: `root` is a fresh, properly aligned allocation for a `KeyboardHidHandler`.
-        unsafe {
-            root.write(KeyboardHidHandler {
-                services,
-                controller: Some(controller),
-                // SAFETY: hid_io is valid for the device lifetime (backed by a BY_DRIVER protocol
-                // reference in UefiHidIo). Transmute erases the borrow lifetime for raw pointer storage.
-                hid_io: Some(core::mem::transmute::<*const dyn HidIo, *const dyn HidIo>(hid_io as *const dyn HidIo)),
-                state: TplMutex::new(services.tpl, Tpl::NOTIFY, KeyboardState::new(processor)),
-                root: Some(root),
-            })
-        };
+        let receiver =
+            Box::new(Self { services, state: TplMutex::new(services.tpl, Tpl::NOTIFY, KeyboardState::new(processor)) });
 
-        // From here on the receiver owns the allocation, so early returns tear down what was installed.
-        let receiver = Self(root);
-        let handler = receiver.handler();
+        let initialize = (|| {
+            let handler = receiver.as_ref();
+            handler.reset(true);
+            handler.install_protocol_interfaces(controller_ref)?;
+            if handler.initialize_keyboard_layout(controller_ref)? {
+                log::trace!("KeyboardHidHandler::new: no existing layout found, installing default");
+                KeyboardHidHandler::install_default_layout(services)?;
+                handler.on_layout_update();
+            }
+            handler.install_repeat_timer(controller_ref)?;
 
-        handler.reset(true);
-        handler.install_protocol_interfaces(controller)?;
-        if handler.initialize_keyboard_layout()? {
-            log::trace!("KeyboardReceiver::new: no existing layout found, installing default");
-            KeyboardHidHandler::install_default_layout(services)?;
-        }
-        handler.install_repeat_timer()?;
-
-        // Register Ctrl-Alt-Delete handler to reset the system. Register only for DEL scan code;
-        // CTRL-ALT shift state is validated in the callback to handle any left/right combination.
-        #[cfg(feature = "ctrl-alt-del")]
-        {
-            let reset_key_data = protocols::simple_text_input_ex::KeyData {
-                key: protocols::simple_text_input::InputKey { scan_code: key_queue::SCAN_DELETE, unicode_char: 0 },
-                key_state: protocols::simple_text_input_ex::KeyState { key_toggle_state: 0, key_shift_state: 0 },
-            };
-            handler.insert_key_notify_callback(reset_key_data, reset_notification_function);
+            // Register Ctrl-Alt-Delete handler to reset the system. Register only for DEL scan code;
+            // CTRL-ALT shift state is validated in the callback to handle any left/right combination.
+            #[cfg(feature = "ctrl-alt-del")]
+            {
+                let reset_key_data = protocols::simple_text_input_ex::KeyData {
+                    key: protocols::simple_text_input::InputKey { scan_code: key_queue::SCAN_DELETE, unicode_char: 0 },
+                    key_state: protocols::simple_text_input_ex::KeyState { key_toggle_state: 0, key_shift_state: 0 },
+                };
+                handler.insert_key_notify_callback(reset_key_data, reset_notification_function);
+            }
+            Ok(())
+        })();
+        if let Err(status) = initialize {
+            if !receiver.as_ref().teardown(controller) {
+                log::error!("KeyboardHidHandler::new: retaining protocol contexts after failed initialization cleanup");
+            }
+            return Err(status);
         }
 
         Ok(receiver)
     }
-}
 
-impl KeyboardReceiver {
-    // Returns a shared reference to the owned handler.
-    fn handler(&self) -> &KeyboardHidHandler {
-        // SAFETY: the pointer was initialized in `new` and is freed only in drop. The handler is never mutably borrowed.
-        unsafe { self.0.as_ref() }
-    }
-}
-
-impl HidReportReceiver for KeyboardReceiver {
-    fn receive_report(&mut self, report: &[u8], hid_io: &dyn HidIo) {
-        self.handler().receive_report(report, hid_io)
-    }
-}
-
-impl Drop for KeyboardReceiver {
-    fn drop(&mut self) {
-        if self.handler().teardown() {
-            // SAFETY: the pointer came from `Box::into_raw` in `new`, and every event and protocol referencing the
-            // handler has been released, so this is the last use of the pointer.
-            drop(unsafe { Box::from_raw(self.0.as_ptr()) });
-        } else {
-            log::error!("KeyboardReceiver::drop: leaking keyboard handler; event or protocol callbacks may still run");
-        }
-    }
-}
-
-impl KeyboardHidHandler {
-    // Closes events and uninstalls protocols. Returns `false` if anything could not be released, in which case its
-    // callbacks may still reference the handler, so the handler must not be freed.
-    fn teardown(&self) -> bool {
+    // Closes events and uninstalls protocols. Failed cleanup retains contexts and events for retry.
+    fn teardown(&self, controller: Handle) -> bool {
         let mut released = true;
         // Close repeat timer first — its callback may reference protocol events.
         if let Err(status) = self.uninstall_repeat_timer() {
             log::error!("KeyboardHidHandler::teardown: Failed to close repeat_timer: {:?}", status);
             released = false;
         }
-        if let Err(status) = self.uninstall_protocol_interfaces() {
+        if let Err(status) = self.uninstall_protocol_interfaces(controller) {
             log::error!("KeyboardHidHandler::teardown: Failed to uninstall protocol interfaces: {:?}", status);
             released = false;
         }
@@ -1102,9 +1050,19 @@ impl KeyboardHidHandler {
     }
 }
 
+impl HidReportReceiver for KeyboardHidHandler {
+    fn receive_report(&self, report: &[u8], hid_io: &dyn HidIo) {
+        KeyboardHidHandler::receive_report(self, report, hid_io)
+    }
+    fn shutdown(&self, controller: Handle) -> Result<(), efi::Status> {
+        if self.teardown(controller) { Ok(()) } else { Err(efi::Status::DEVICE_ERROR) }
+    }
+}
+
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use alloc::vec;
+    use core::ptr::NonNull;
 
     use hidparser::{
         ReportDescriptor, ReportField, VariableField,
@@ -1113,6 +1071,62 @@ mod test {
     use r_efi::{efi, protocols};
 
     use super::*;
+
+    pub(crate) struct TestKeyboard {
+        harness: crate::hid_io::test::ManagedHarness,
+        root: NonNull<KeyboardHidHandler>,
+        source: Option<Box<crate::hid_io::test::Source>>,
+    }
+
+    impl TestKeyboard {
+        pub(crate) fn new(services: HidServices) -> Self {
+            let source = Box::new(crate::hid_io::test::Source::new(false));
+            let harness = crate::hid_io::test::managed(&source, false, false);
+            assert_eq!(harness.start(), efi::Status::SUCCESS);
+            let receiver = Box::new(KeyboardHidHandler {
+                services,
+                state: TplMutex::new(services.tpl, Tpl::NOTIFY, KeyboardState::new(KeyboardProcessor::new())),
+            });
+            let root = NonNull::from(receiver.as_ref());
+            harness.replace_receivers(vec![receiver]);
+            Self { harness, root, source: Some(source) }
+        }
+
+        fn handler(&self) -> &KeyboardHidHandler {
+            self
+        }
+
+        pub(crate) fn controller_ref(&self) -> ControllerStateRef<crate::hid::HidDriver> {
+            self.harness.driver.state_ref(crate::test_stubs::test_handle(2))
+        }
+
+        fn set_key_toggle_state(&self, toggle_state: u8) {
+            let _ = simple_text_in_ex::test::set_toggle_state(self, toggle_state);
+        }
+
+        pub(crate) fn begin_shutdown(&self) {
+            self.harness.begin_shutdown();
+        }
+    }
+
+    impl core::ops::Deref for TestKeyboard {
+        type Target = KeyboardHidHandler;
+
+        fn deref(&self) -> &Self::Target {
+            // SAFETY: the fixture owns the source and ControllerDriver state, which retains the receiver until
+            // fixture teardown.
+            unsafe { self.root.as_ref() }
+        }
+    }
+
+    impl Drop for TestKeyboard {
+        fn drop(&mut self) {
+            if self.harness.stop() != efi::Status::SUCCESS {
+                // A failed Stop retains ControllerDriver state and its source usage.
+                Box::leak(self.source.take().unwrap());
+            }
+        }
+    }
 
     fn modifier_field(usage: u32, bit: u32) -> VariableField {
         VariableField {
@@ -1201,6 +1215,50 @@ mod test {
             features: vec![],
             bad_features: vec![],
         }
+    }
+
+    #[test]
+    fn toggle_state_sends_led_reports_with_shared_source_and_without_state_lock() {
+        let keyboard = TestKeyboard::new(crate::test_stubs::mock_services(|_, _, _| {}));
+        keyboard.process_descriptor(keyboard_with_leds_descriptor()).unwrap();
+        let root = keyboard.root;
+        let binding = keyboard.harness.binding.clone();
+        *keyboard.source.as_ref().unwrap().on_output_report.borrow_mut() = Some(Box::new(move || {
+            // SAFETY: the ControllerDriver shared source borrow retains this fixture's keyboard receiver
+            // during output.
+            let handler = unsafe { root.as_ref() };
+            assert!(handler.state.try_lock().is_ok());
+            let binding = binding.get();
+            assert_eq!(
+                // SAFETY: the binding is ControllerDriver-owned and remains installed throughout this callback.
+                unsafe { ((*binding).stop)(binding, crate::test_stubs::test_handle(2).as_raw(), 0, ptr::null_mut(),) },
+                efi::Status::ACCESS_DENIED
+            );
+        }));
+        let toggle =
+            protocols::simple_text_input_ex::TOGGLE_STATE_VALID | protocols::simple_text_input_ex::CAPS_LOCK_ACTIVE;
+        keyboard.set_key_toggle_state(toggle);
+        assert_eq!(*keyboard.source.as_ref().unwrap().output_reports.borrow(), vec![vec![2]]);
+        keyboard.set_key_toggle_state(toggle);
+        assert_eq!(keyboard.source.as_ref().unwrap().output_reports.borrow().len(), 1);
+    }
+
+    #[test]
+    fn toggle_state_does_not_use_source_while_controller_is_exclusively_borrowed() {
+        let keyboard = TestKeyboard::new(crate::test_stubs::mock_services(|_, _, _| {}));
+        keyboard.process_descriptor(keyboard_with_leds_descriptor()).unwrap();
+        let toggle =
+            protocols::simple_text_input_ex::TOGGLE_STATE_VALID | protocols::simple_text_input_ex::NUM_LOCK_ACTIVE;
+        keyboard
+            .harness
+            .driver
+            .with_state(crate::test_stubs::test_handle(2), |_| {
+                assert_eq!(simple_text_in_ex::test::set_toggle_state(&keyboard, toggle), efi::Status::ACCESS_DENIED);
+            })
+            .unwrap();
+        assert!(keyboard.source.as_ref().unwrap().output_reports.borrow().is_empty());
+        keyboard.set_key_toggle_state(toggle);
+        assert_eq!(*keyboard.source.as_ref().unwrap().output_reports.borrow(), vec![vec![1]]);
     }
 
     // --- processor defaults ---
@@ -2096,9 +2154,9 @@ mod test {
             }
         }
 
-        fn setup_handler() -> KeyboardHidHandler {
+        fn setup_handler() -> TestKeyboard {
             let boot_services = mock_boot_services_for_repeat();
-            let handler = KeyboardHidHandler::new_for_test(boot_services);
+            let handler = TestKeyboard::new(boot_services);
             handler.process_descriptor(boot_keyboard_descriptor()).unwrap();
             handler.set_layout(Some(layout::get_default_keyboard_layout()));
             // Set a timer event so repeat logic is exercised.
@@ -2230,6 +2288,8 @@ mod test {
     mod teardown_tests {
         use super::*;
         use crate::test_stubs::{mock_services, test_event};
+        use alloc::rc::Rc;
+        use core::cell::{Cell, RefCell};
         use core::sync::atomic::{AtomicUsize, Ordering};
         use patina::component::service::uefi_services::{event::EventError, protocol::ProtocolError};
         use std::thread_local;
@@ -2241,15 +2301,89 @@ mod test {
                 const { core::cell::RefCell::new(None) };
         }
 
-        // Leaks a test handler into a receiver and sets its root, mirroring `KeyboardReceiver::new`.
-        fn leaked_receiver(services: crate::HidServices) -> KeyboardReceiver {
-            let root: NonNull<KeyboardHidHandler> =
-                NonNull::new(Box::into_raw(Box::<KeyboardHidHandler>::new_uninit())).unwrap().cast();
-            // SAFETY: root is a fresh, uninitialized allocation for a KeyboardHidHandler.
-            unsafe {
-                root.write(KeyboardHidHandler { root: Some(root), ..KeyboardHidHandler::new_for_test(services) })
-            };
-            KeyboardReceiver(root)
+        #[test]
+        fn constructor_rolls_back_installed_protocol_on_later_initialization_failure() {
+            let fixture = TestKeyboard::new(mock_services(|_, _, _| {}));
+            let closed = Rc::new(RefCell::new(Vec::new()));
+            let observed = closed.clone();
+            let services = mock_services(|protocols, events, _| {
+                protocols.expect_install_interface().times(1).returning(|handle, _, _| Ok(handle.unwrap()));
+                protocols.expect_uninstall_interface().times(1).returning(|_, _, _| Ok(()));
+                let mut next_event = 0x42;
+                events.expect_create_wait_event().returning(move |_, _| {
+                    let event = test_event(next_event);
+                    next_event += 1;
+                    Ok(event)
+                });
+                events.expect_create_event().returning(|_, _| Err(EventError::Internal));
+                events.expect_close_event().returning_st(move |event| {
+                    observed.borrow_mut().push(event);
+                    Ok(())
+                });
+            });
+            let mut hid_io = crate::hid_io::MockHidIo::new();
+            hid_io.expect_get_report_descriptor().returning(|| Ok(keyboard_with_leds_descriptor()));
+            let result =
+                KeyboardHidHandler::new(services, crate::test_stubs::test_handle(2), &hid_io, fixture.controller_ref());
+            assert!(matches!(result, Err(efi::Status::UNSUPPORTED)));
+            assert_eq!(*closed.borrow(), vec![test_event(0x43), test_event(0x42)]);
+        }
+
+        #[test]
+        fn constructor_failure_retains_context_but_callbacks_resolve_sdk_handler() {
+            let fixture = TestKeyboard::new(mock_services(|_, _, _| {}));
+            let context = Rc::new(Cell::new(None::<NonNull<simple_text_in::SimpleTextInFfi>>));
+            let captured_context = context.clone();
+            let callback: Rc<RefCell<Option<EventCallback>>> = Rc::new(RefCell::new(None));
+            let captured_callback = callback.clone();
+            let fail_close = Rc::new(Cell::new(true));
+            let failure = fail_close.clone();
+            let closes = Rc::new(Cell::new(0));
+            let close_count = closes.clone();
+            let signals = Rc::new(Cell::new(0));
+            let signal_count = signals.clone();
+            let services = mock_services(|protocols, events, _| {
+                protocols.expect_install_interface().returning_st(move |_, _, interface| {
+                    captured_context.set(NonNull::new(interface.as_raw().cast()));
+                    Err(ProtocolError::AccessDenied)
+                });
+                protocols.expect_uninstall_interface().returning(|_, _, _| Err(ProtocolError::NotFound));
+                events.expect_create_wait_event().returning_st(move |_, notify| {
+                    *captured_callback.borrow_mut() = Some(notify);
+                    Ok(test_event(0x42))
+                });
+                events.expect_close_event().returning_st(move |_| {
+                    close_count.set(close_count.get() + 1);
+                    if failure.get() { Err(EventError::InvalidParameter) } else { Ok(()) }
+                });
+                events.expect_signal_event().returning_st(move |_| {
+                    signal_count.set(signal_count.get() + 1);
+                    Ok(())
+                });
+            });
+            let mut hid_io = crate::hid_io::MockHidIo::new();
+            hid_io.expect_get_report_descriptor().returning(|| Ok(keyboard_with_leds_descriptor()));
+            let result =
+                KeyboardHidHandler::new(services, crate::test_stubs::test_handle(2), &hid_io, fixture.controller_ref());
+            assert!(matches!(result, Err(efi::Status::ACCESS_DENIED)));
+            assert_eq!(closes.get(), 2);
+            assert_eq!(
+                // SAFETY: failed cleanup leaves the ABI context allocated, independently of the failed handler.
+                unsafe { context.get().unwrap().as_ref() }.controller_ref.controller(),
+                fixture.controller_ref().controller()
+            );
+            fixture.set_layout(Some(layout::get_default_keyboard_layout()));
+            fixture.state.lock().key_queue.keystroke(Usage::from(0x00070028u32), key_queue::KeyAction::KeyDown);
+            callback.borrow_mut().as_mut().unwrap()(test_event(0x42));
+            assert_eq!(signals.get(), 1);
+            fail_close.set(false);
+            simple_text_in::SimpleTextInFfi::uninstall(
+                services,
+                crate::test_stubs::test_handle(2),
+                context.get().unwrap(),
+            )
+            .unwrap();
+            drop(callback.borrow_mut().take());
         }
 
         #[test]
@@ -2267,9 +2401,9 @@ mod test {
                 events.expect_close_event().returning(|_| Ok(()));
             });
 
-            let receiver = leaked_receiver(services);
+            let receiver = TestKeyboard::new(services);
             let handler = receiver.handler();
-            handler.install_repeat_timer().unwrap();
+            handler.install_repeat_timer(receiver.controller_ref()).unwrap();
             handler.state.lock().processor.repeat_key = Some(Usage::from(0x00070004u32));
 
             // The closure reaches the handler and re-arms the timer.
@@ -2281,15 +2415,29 @@ mod test {
         }
 
         #[test]
-        fn installers_require_root() {
-            let services = mock_services(|_, _, _| {});
-            let handler = KeyboardHidHandler::new_for_test(services);
-            assert_eq!(handler.install_repeat_timer(), Err(efi::Status::NOT_READY));
-            assert_eq!(handler.install_layout_change_event(), Err(efi::Status::NOT_READY));
-            assert_eq!(
-                handler.install_protocol_interfaces(crate::test_stubs::test_handle(0x2)),
-                Err(efi::Status::NOT_READY)
-            );
+        fn uninstall_repeat_timer_only_closes_event_and_retains_failed_close_for_retry() {
+            let fail_close = Rc::new(Cell::new(true));
+            let failure = fail_close.clone();
+            let services = mock_services(|_, events, timers| {
+                timers.expect_set_timer().never();
+                events.expect_close_event().withf(|event| *event == test_event(0x42)).times(2).returning_st(
+                    move |_| {
+                        if failure.get() { Err(EventError::InvalidParameter) } else { Ok(()) }
+                    },
+                );
+            });
+            let handler = TestKeyboard::new(services);
+            {
+                let mut state = handler.state.lock();
+                state.repeat_timer_event = Some(test_event(0x42));
+                state.processor.repeat_key = Some(Usage::from(0x00070004u32));
+            }
+            assert_eq!(handler.uninstall_repeat_timer(), Err(efi::Status::INVALID_PARAMETER));
+            assert!(handler.state.lock().processor.repeat_key.is_none());
+            assert_eq!(handler.state.lock().repeat_timer_event, Some(test_event(0x42)));
+            fail_close.set(false);
+            assert_eq!(handler.uninstall_repeat_timer(), Ok(()));
+            assert!(handler.state.lock().repeat_timer_event.is_none());
         }
 
         #[test]
@@ -2298,9 +2446,9 @@ mod test {
                 events.expect_close_event().returning(|_| Ok(()));
             });
 
-            let handler = KeyboardHidHandler::new_for_test(services);
+            let handler = TestKeyboard::new(services);
             handler.state.lock().layout_change_event = Some(test_event(0x43));
-            assert!(handler.teardown());
+            assert!(handler.teardown(crate::test_stubs::test_handle(2)));
             assert!(handler.state.lock().layout_change_event.is_none());
         }
 
@@ -2310,9 +2458,9 @@ mod test {
                 events.expect_close_event().returning(|_| Err(EventError::InvalidParameter));
             });
 
-            let handler = KeyboardHidHandler::new_for_test(services);
+            let handler = TestKeyboard::new(services);
             handler.state.lock().layout_change_event = Some(test_event(0x43));
-            assert!(!handler.teardown());
+            assert!(!handler.teardown(crate::test_stubs::test_handle(2)));
             // The event is retained, so its callback (if any) still has a live handler to reference.
             assert_eq!(handler.state.lock().layout_change_event, Some(test_event(0x43)));
         }
@@ -2323,17 +2471,20 @@ mod test {
                 protocols.expect_uninstall_interface().returning(|_, _, _| Err(ProtocolError::AccessDenied));
             });
 
-            let mut handler = KeyboardHidHandler::new_for_test(services);
-            let ctx = simple_text_in::test::leaked_context(services, &mut handler);
-            handler.controller = Some(crate::test_stubs::test_handle(0x2));
-            handler.state.lock().simple_text_in = ctx;
+            let handler = TestKeyboard::new(services);
+            let ctx = simple_text_in::test::leaked_context(services, &handler);
+            handler.state.lock().simple_text_in = Some(ctx);
 
-            assert_eq!(handler.uninstall_protocol_interfaces(), Err(efi::Status::ACCESS_DENIED));
-            handler.state.lock().simple_text_in = ctx;
-            assert!(!handler.teardown());
+            assert_eq!(
+                handler.uninstall_protocol_interfaces(crate::test_stubs::test_handle(2)),
+                Err(efi::Status::ACCESS_DENIED)
+            );
+            handler.state.lock().simple_text_in = Some(ctx);
+            assert!(!handler.teardown(crate::test_stubs::test_handle(2)));
 
+            handler.state.lock().simple_text_in = None;
             // SAFETY: uninstall failed, so the context was not freed; reclaim it for cleanup.
-            drop(unsafe { Box::from_raw(ctx) });
+            drop(unsafe { Box::from_raw(ctx.as_ptr()) });
         }
     }
 }

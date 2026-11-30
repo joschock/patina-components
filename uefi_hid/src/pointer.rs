@@ -28,7 +28,7 @@ use hidparser::{
 use patina::{
     component::service::{
         Service,
-        uefi_services::{handle::Handle, tpl::TplServices},
+        uefi_services::{controller_driver::ControllerStateRef, handle::Handle, tpl::TplServices},
     },
     uefi::{boot_services::tpl::Tpl, tpl_mutex::TplMutex},
 };
@@ -55,24 +55,67 @@ const DIGITIZER_CONTACT_COUNT: u32 = 0x000d0054;
 const AXIS_RESOLUTION: u64 = 1024;
 const CENTER: u64 = AXIS_RESOLUTION / 2;
 
-/// Mutable pointer state updated during report processing.
-#[derive(Debug)]
+/// Pointer processing and protocol state protected by the handler's single TPL_NOTIFY mutex.
 pub(crate) struct PointerState {
+    processor: PointerProcessor,
+    absolute_pointer: Option<NonNull<AbsolutePointerFfi>>,
+}
+
+impl PointerState {
+    fn new(processor: PointerProcessor) -> Self {
+        Self { processor, absolute_pointer: None }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.processor.reset();
+    }
+}
+
+// Defines a report and the fields of interest within it.
+#[derive(Default)]
+struct PointerInputReportSpec {
+    report_id: Option<ReportId>,
+    report_size: usize,
+    relevant_fields: Vec<VariableField>,
+}
+
+// Defines counters for determining how many contact points need to be handled
+#[derive(Default, Clone)]
+struct UsageUpdateCounter {
+    x: usize,
+    y: usize,
+    z: usize,
+    button: usize,
+    switch: usize,
+}
+
+// Core pointer data processing logic, independent of UEFI boot services.
+pub(crate) struct PointerProcessor {
+    input_reports: BTreeMap<Option<ReportId>, PointerInputReportSpec>,
+    pub(crate) supported_usages: BTreeSet<Usage>,
+    report_id_present: bool,
     pub(crate) state_changed: bool,
     pub(crate) current_state: protocols::absolute_pointer::State,
     contact_count: Option<usize>,
 }
 
-impl PointerState {
-    // Creates a new PointerState centered at the default position.
+impl PointerProcessor {
+    // Creates a new processor with empty report maps and centered input state.
     fn new() -> Self {
-        let mut state = Self { state_changed: false, current_state: Default::default(), contact_count: None };
-        state.reset();
-        state
+        let mut processor = Self {
+            input_reports: BTreeMap::new(),
+            supported_usages: BTreeSet::new(),
+            report_id_present: false,
+            state_changed: false,
+            current_state: Default::default(),
+            contact_count: None,
+        };
+        processor.reset();
+        processor
     }
 
-    /// Resets the pointer state to the default values.
-    pub(crate) fn reset(&mut self) {
+    /// Resets input state without discarding descriptor configuration.
+    fn reset(&mut self) {
         self.current_state = Default::default();
         self.current_state.current_x = CENTER;
         self.current_state.current_y = CENTER;
@@ -94,102 +137,63 @@ impl PointerState {
         }
     }
 
-    // Updates the axis value from the given report field.
-    fn axis_handler(&mut self, field: &VariableField, report: &[u8]) {
+    // Updates the axis value from the given report field and returns whether it changed.
+    fn axis_handler(state: &mut protocols::absolute_pointer::State, field: &VariableField, report: &[u8]) -> bool {
         let current_value = match field.usage.into() {
-            GENERIC_DESKTOP_X => &mut self.current_state.current_x,
-            GENERIC_DESKTOP_Y => &mut self.current_state.current_y,
-            GENERIC_DESKTOP_Z | GENERIC_DESKTOP_WHEEL => &mut self.current_state.current_z,
-            _ => return,
+            GENERIC_DESKTOP_X => &mut state.current_x,
+            GENERIC_DESKTOP_Y => &mut state.current_y,
+            GENERIC_DESKTOP_Z | GENERIC_DESKTOP_WHEEL => &mut state.current_z,
+            _ => return false,
         };
         if let Some(new_value) = Self::resolve_axis(*current_value, field, report)
             && *current_value != new_value
         {
             *current_value = new_value;
-            self.state_changed = true;
+            return true;
         }
+        false
     }
 
-    // Updates button state from the given report field.
-    fn button_handler(&mut self, field: &VariableField, report: &[u8]) {
+    // Updates button state from the given report field and returns whether it changed.
+    fn button_handler(state: &mut protocols::absolute_pointer::State, field: &VariableField, report: &[u8]) -> bool {
         let shift = match field.usage.into() {
             x @ BUTTON_MIN..=BUTTON_MAX => x - BUTTON_MIN,
             x @ DIGITIZER_SWITCH_MIN..=DIGITIZER_SWITCH_MAX => x - DIGITIZER_SWITCH_MIN,
-            _ => return,
+            _ => return false,
         };
 
         if let Some(button_value) = field.field_value(report) {
             let button_value = button_value as u32;
 
             if shift > u32::BITS {
-                return;
+                return false;
             }
             let button_value = button_value << shift;
 
-            let new_buttons = self.current_state.active_buttons
+            let new_buttons = state.active_buttons
                 & !(1 << shift) // zero the relevant bit in the button state field.
                 | button_value; // or in the current button state into that bit position.
 
-            if new_buttons != self.current_state.active_buttons {
-                self.current_state.active_buttons = new_buttons;
-                self.state_changed = true;
+            if new_buttons != state.active_buttons {
+                state.active_buttons = new_buttons;
+                return true;
             }
         }
+        false
     }
 
     // Updates the contact count from the given report field.
-    fn contact_count_handler(&mut self, field: &VariableField, report: &[u8]) {
-        if let Some(contact_count) = field.field_value(report) {
-            if let Ok(contact_count) = usize::try_from(contact_count) {
-                self.contact_count = Some(contact_count);
+    fn contact_count_handler(contact_count: &mut Option<usize>, field: &VariableField, report: &[u8]) {
+        if let Some(value) = field.field_value(report) {
+            if let Ok(value) = usize::try_from(value) {
+                *contact_count = Some(value);
             } else {
-                log::debug!("Ignoring negative contact_count: {}", contact_count);
+                log::debug!("Ignoring negative contact_count: {}", value);
             }
         }
     }
-}
 
-// Function pointer type for per-field report processing.
-type ReportHandler = fn(&mut PointerState, field: &VariableField, report: &[u8]);
-
-// Maps a given HID report field to a routine that handles input from it.
-struct PointerInputFieldHandler {
-    field: VariableField,
-    report_handler: ReportHandler,
-}
-
-// Defines a report and the fields of interest within it.
-#[derive(Default)]
-struct PointerInputReportSpec {
-    report_id: Option<ReportId>,
-    report_size: usize,
-    relevant_fields: Vec<PointerInputFieldHandler>,
-}
-
-// Defines counters for determining how many contact points need to be handled
-#[derive(Default, Clone)]
-struct UsageUpdateCounter {
-    x: usize,
-    y: usize,
-    z: usize,
-    button: usize,
-    switch: usize,
-}
-
-// Core pointer data processing logic, independent of UEFI boot services.
-pub(crate) struct PointerProcessor {
-    input_reports: BTreeMap<Option<ReportId>, PointerInputReportSpec>,
-    pub(crate) supported_usages: BTreeSet<Usage>,
-    report_id_present: bool,
-}
-
-impl PointerProcessor {
-    // Creates a new processor with empty report maps.
-    fn new() -> Self {
-        Self { input_reports: BTreeMap::new(), supported_usages: BTreeSet::new(), report_id_present: false }
-    }
-
-    // Parses a report descriptor and registers relevant field handlers.
+    // Parses a report descriptor and registers relevant fields.
     fn process_descriptor(&mut self, descriptor: ReportDescriptor) -> Result<(), efi::Status> {
         let multiple_reports = descriptor.input_reports.len() > 1;
         log::trace!("pointer::process_descriptor: {:?} input report(s) in descriptor", descriptor.input_reports.len(),);
@@ -207,26 +211,24 @@ impl PointerProcessor {
 
             for field in &report.fields {
                 if let ReportField::Variable(field) = field {
-                    let handler: Option<(ReportHandler, bool)> = match field.usage.into() {
+                    let insert_first = match field.usage.into() {
                         // Contact count is processed first to ensure that if counters are present, we can enforce
                         // them when processing the rest of the fields in the report.
-                        DIGITIZER_CONTACT_COUNT => Some((PointerState::contact_count_handler, true)),
-                        GENERIC_DESKTOP_X | GENERIC_DESKTOP_Y | GENERIC_DESKTOP_Z | GENERIC_DESKTOP_WHEEL => {
-                            Some((PointerState::axis_handler, false))
-                        }
-                        BUTTON_MIN..=BUTTON_MAX => Some((PointerState::button_handler, false)),
-                        DIGITIZER_SWITCH_MIN..=DIGITIZER_SWITCH_MAX => Some((PointerState::button_handler, false)),
-                        _ => None,
+                        DIGITIZER_CONTACT_COUNT => true,
+                        GENERIC_DESKTOP_X
+                        | GENERIC_DESKTOP_Y
+                        | GENERIC_DESKTOP_Z
+                        | GENERIC_DESKTOP_WHEEL
+                        | BUTTON_MIN..=BUTTON_MAX
+                        | DIGITIZER_SWITCH_MIN..=DIGITIZER_SWITCH_MAX => false,
+                        _ => continue,
                     };
-                    if let Some((report_handler, insert_first)) = handler {
-                        let entry = PointerInputFieldHandler { field: field.clone(), report_handler };
-                        if insert_first {
-                            report_data.relevant_fields.insert(0, entry);
-                        } else {
-                            report_data.relevant_fields.push(entry);
-                        }
-                        self.supported_usages.insert(field.usage);
+                    if insert_first {
+                        report_data.relevant_fields.insert(0, field.clone());
+                    } else {
+                        report_data.relevant_fields.push(field.clone());
                     }
+                    self.supported_usages.insert(field.usage);
                 }
             }
 
@@ -247,7 +249,7 @@ impl PointerProcessor {
     }
 
     // Processes an incoming HID report and updates pointer state.
-    fn process_report(&self, report: &[u8], state: &mut PointerState) {
+    fn process_report(&mut self, report: &[u8]) {
         if report.is_empty() {
             return;
         }
@@ -264,7 +266,7 @@ impl PointerProcessor {
         }
 
         if let Some(report_data) = self.input_reports.get(&report_id) {
-            state.contact_count = None;
+            self.contact_count = None;
             let mut counters = UsageUpdateCounter::default();
 
             if report.len() != report_data.report_size {
@@ -277,7 +279,7 @@ impl PointerProcessor {
             }
 
             for field in &report_data.relevant_fields {
-                let counter = match field.field.usage.into() {
+                let counter = match field.usage.into() {
                     DIGITIZER_CONTACT_COUNT => None,
                     GENERIC_DESKTOP_X => Some(&mut counters.x),
                     GENERIC_DESKTOP_Y => Some(&mut counters.y),
@@ -288,13 +290,22 @@ impl PointerProcessor {
                 };
 
                 if let Some(counter) = counter {
-                    if state.contact_count.is_some_and(|c| *counter >= c) {
+                    if self.contact_count.is_some_and(|c| *counter >= c) {
                         continue;
                     }
                     *counter += 1;
                 }
 
-                (field.report_handler)(state, &field.field, report);
+                match field.usage.into() {
+                    DIGITIZER_CONTACT_COUNT => Self::contact_count_handler(&mut self.contact_count, field, report),
+                    GENERIC_DESKTOP_X | GENERIC_DESKTOP_Y | GENERIC_DESKTOP_Z | GENERIC_DESKTOP_WHEEL => {
+                        self.state_changed |= Self::axis_handler(&mut self.current_state, field, report);
+                    }
+                    BUTTON_MIN..=BUTTON_MAX | DIGITIZER_SWITCH_MIN..=DIGITIZER_SWITCH_MAX => {
+                        self.state_changed |= Self::button_handler(&mut self.current_state, field, report);
+                    }
+                    _ => continue,
+                }
             }
         }
     }
@@ -302,82 +313,88 @@ impl PointerProcessor {
 
 /// Pointer HID handler that processes reports and produces UEFI AbsolutePointer state.
 ///
-/// Protocol entry points and report delivery use shared references derived from the receiver's root pointer.
-/// The processor is immutable after construction; mutable input state is protected at TPL_NOTIFY.
+/// Protocol entry points and report delivery borrow the ControllerDriver-owned handler through controller state.
+/// The processor, input data, and protocol state are protected together at TPL_NOTIFY.
+/// Only shared references are formed after publication, and the mutex is released before protocol or event services.
 pub struct PointerHidHandler {
-    pub(crate) processor: PointerProcessor,
+    services: HidServices,
     pub(crate) state: TplMutex<PointerState, Service<dyn TplServices>>,
 }
 
+fn with_pointer<R>(
+    controller: ControllerStateRef<crate::hid::HidDriver>,
+    operation: impl FnOnce(&PointerHidHandler) -> R,
+) -> Result<R, efi::Status> {
+    controller
+        .with_shared(|state| state.receiver::<PointerHidHandler>().map(operation))
+        .map_err(crate::to_status)?
+        .ok_or(efi::Status::DEVICE_ERROR)
+}
+
 impl PointerHidHandler {
-    fn receive_report(&self, report: &[u8]) {
-        log::trace!("pointer::receive_report: {:?} bytes", report.len());
-        self.processor.process_report(report, &mut self.state.lock());
-    }
-}
-
-/// Owns the pointer handler allocation and its installed protocol context.
-///
-/// Keeping ownership separate from the handler lets report delivery borrow this receiver mutably without
-/// exclusively borrowing the handler referenced by protocol entry points.
-pub struct PointerReceiver {
-    services: HidServices,
-    controller: Handle,
-    absolute_pointer: Option<*mut AbsolutePointerFfi>,
-    root: NonNull<PointerHidHandler>,
-}
-
-impl PointerReceiver {
     /// Creates a fully initialized Pointer HID handler for the given controller.
-    pub fn new(services: HidServices, controller: Handle, hid_io: &dyn HidIo) -> Result<Self, efi::Status> {
+    ///
+    /// The returned Box is stored in controller state; callbacks resolve it through that state.
+    pub(crate) fn new(
+        services: HidServices,
+        controller: Handle,
+        hid_io: &dyn HidIo,
+        controller_ref: ControllerStateRef<crate::hid::HidDriver>,
+    ) -> Result<Box<Self>, efi::Status> {
         let mut processor = PointerProcessor::new();
         let descriptor = hid_io.get_report_descriptor()?;
         processor.process_descriptor(descriptor)?;
 
-        let root = NonNull::new(Box::into_raw(Box::new(PointerHidHandler {
-            processor,
-            state: TplMutex::new(services.tpl, Tpl::NOTIFY, PointerState::new()),
-        })))
-        .expect("Box pointers are non-null");
-
-        let mut receiver = Self { services, controller, absolute_pointer: None, root };
-        let mode = AbsolutePointerFfi::initialize_mode(receiver.handler());
-        receiver.absolute_pointer =
-            Some(AbsolutePointerFfi::install(services, controller, root.as_ptr().cast_const(), mode)?);
-        Ok(receiver)
-    }
-
-    fn handler(&self) -> &PointerHidHandler {
-        // SAFETY: root is initialized in new and freed only after the protocol context has been released.
-        // All accesses to the handler derive shared references from this root.
-        unsafe { self.root.as_ref() }
-    }
-}
-
-impl HidReportReceiver for PointerReceiver {
-    fn receive_report(&mut self, report: &[u8], _hid_io: &dyn HidIo) {
-        self.handler().receive_report(report);
-    }
-}
-
-impl Drop for PointerReceiver {
-    fn drop(&mut self) {
-        if let Some(context) = self.absolute_pointer.take()
-            && let Err(status) = AbsolutePointerFfi::uninstall(self.services, self.controller, context)
-        {
-            log::error!(
-                "PointerReceiver::drop: leaking pointer handler; failed to release absolute_pointer: {:?}",
-                status
-            );
-            return;
+        let handler =
+            Box::new(Self { state: TplMutex::new(services.tpl, Tpl::NOTIFY, PointerState::new(processor)), services });
+        if let Err(status) = handler.install_protocol_interface(controller_ref) {
+            if let Err(error) = handler.uninstall_protocol_interface(controller) {
+                log::error!("PointerHidHandler::new: failed initialization cleanup: {error:x?}");
+            }
+            return Err(status);
         }
-        // SAFETY: root came from Box::into_raw and all installed contexts referencing it have been released.
-        drop(unsafe { Box::from_raw(self.root.as_ptr()) });
+        Ok(handler)
+    }
+
+    fn install_protocol_interface(
+        &self,
+        controller: ControllerStateRef<crate::hid::HidDriver>,
+    ) -> Result<(), efi::Status> {
+        let mode = self.initialize_mode();
+        let context = AbsolutePointerFfi::install(self.services, controller, self, mode)?;
+        self.state.lock().absolute_pointer = Some(context);
+        Ok(())
+    }
+
+    fn initialize_mode(&self) -> protocols::absolute_pointer::Mode {
+        AbsolutePointerFfi::initialize_mode(&self.state.lock().processor)
+    }
+
+    fn uninstall_protocol_interface(&self, controller: Handle) -> Result<(), efi::Status> {
+        let context = self.state.lock().absolute_pointer.take();
+        if let Some(context) = context
+            && let Err(status) = AbsolutePointerFfi::uninstall(self.services, controller, context)
+        {
+            self.state.lock().absolute_pointer = Some(context);
+            return Err(status);
+        }
+        Ok(())
+    }
+}
+
+impl HidReportReceiver for PointerHidHandler {
+    fn receive_report(&self, report: &[u8], _hid_io: &dyn HidIo) {
+        log::trace!("pointer::receive_report: {:?} bytes", report.len());
+        self.state.lock().processor.process_report(report);
+    }
+    fn shutdown(&self, controller: Handle) -> Result<(), efi::Status> {
+        self.uninstall_protocol_interface(controller)
     }
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
+    use core::ptr::NonNull;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use hidparser::{
         ReportDescriptor, ReportField, VariableField,
@@ -387,11 +404,53 @@ mod test {
 
     use super::*;
 
-    impl PointerHidHandler {
-        pub(super) fn new_for_test(services: HidServices) -> Self {
-            Self {
-                processor: PointerProcessor::new(),
-                state: TplMutex::new(services.tpl, Tpl::NOTIFY, PointerState::new()),
+    pub(crate) struct TestPointer {
+        harness: crate::hid_io::test::ManagedHarness,
+        root: NonNull<PointerHidHandler>,
+        source: Option<Box<crate::hid_io::test::Source>>,
+    }
+
+    impl TestPointer {
+        pub(crate) fn new(services: HidServices) -> Self {
+            Self::with_processor(services, PointerProcessor::new())
+        }
+
+        fn with_processor(services: HidServices, processor: PointerProcessor) -> Self {
+            let source = Box::new(crate::hid_io::test::Source::new(false));
+            let harness = crate::hid_io::test::managed(&source, false, false);
+            assert_eq!(harness.start(), efi::Status::SUCCESS);
+            let handler = Box::new(PointerHidHandler {
+                services,
+                state: TplMutex::new(services.tpl, Tpl::NOTIFY, PointerState::new(processor)),
+            });
+            let root = NonNull::from(handler.as_ref());
+            harness.replace_receivers(alloc::vec![handler]);
+            Self { harness, root, source: Some(source) }
+        }
+
+        pub(crate) fn begin_shutdown(&self) {
+            self.harness.begin_shutdown();
+        }
+
+        pub(crate) fn controller_ref(&self) -> ControllerStateRef<crate::hid::HidDriver> {
+            self.harness.driver.state_ref(crate::test_stubs::test_handle(2))
+        }
+    }
+
+    impl core::ops::Deref for TestPointer {
+        type Target = PointerHidHandler;
+
+        fn deref(&self) -> &Self::Target {
+            // SAFETY: ControllerDriver retains the handler until fixture teardown; the fixture exposes only
+            // shared access.
+            unsafe { self.root.as_ref() }
+        }
+    }
+
+    impl Drop for TestPointer {
+        fn drop(&mut self) {
+            if !self.harness.driver.controllers().is_empty() && self.harness.stop() != efi::Status::SUCCESS {
+                Box::leak(self.source.take().unwrap());
             }
         }
     }
@@ -432,15 +491,17 @@ mod test {
         }
     }
 
-    fn receiver_for_test(services: HidServices) -> PointerReceiver {
-        let mut hid_io = crate::hid_io::MockHidIo::new();
-        hid_io.expect_get_report_descriptor().returning(|| {
-            Ok(descriptor_with_fields(
+    fn receiver_for_test(services: HidServices) -> TestPointer {
+        let mut processor = PointerProcessor::new();
+        processor
+            .process_descriptor(descriptor_with_fields(
                 alloc::vec![ReportField::Variable(absolute_field(GENERIC_DESKTOP_X, 0..8, 255))],
                 8,
             ))
-        });
-        PointerReceiver::new(services, crate::test_stubs::test_handle(0x2), &hid_io).unwrap()
+            .unwrap();
+        let receiver = TestPointer::with_processor(services, processor);
+        receiver.install_protocol_interface(receiver.controller_ref()).unwrap();
+        receiver
     }
 
     #[test]
@@ -456,61 +517,113 @@ mod test {
                 Ok(())
             });
         });
-        let mut receiver = receiver_for_test(services);
+        let receiver = receiver_for_test(services);
         receiver.receive_report(&[128], &crate::hid_io::MockHidIo::new());
-        assert!(receiver.handler().state.lock().state_changed);
+        assert!(receiver.state.lock().processor.state_changed);
+        let context = receiver.state.lock().absolute_pointer.unwrap();
+        let protocol = context.cast::<protocols::absolute_pointer::Protocol>().as_ptr();
+        // SAFETY: the installed protocol is the first field of the live, ControllerDriver-owned context.
+        assert_eq!(unsafe { ((*protocol).reset)(protocol, false) }, efi::Status::SUCCESS);
+        assert!(!receiver.state.lock().processor.state_changed);
+        assert_eq!(receiver.state.lock().absolute_pointer, Some(context));
+        receiver.receive_report(&[0], &crate::hid_io::MockHidIo::new());
+        assert_eq!(receiver.state.lock().processor.current_state.current_x, 0);
         drop(receiver);
         assert_eq!(closed.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn receiver_retains_handler_on_protocol_uninstall_failure() {
+        let failed = alloc::rc::Rc::new(core::cell::Cell::new(false));
+        let failure = failed.clone();
+        let root = alloc::rc::Rc::new(core::cell::Cell::new(None::<NonNull<PointerHidHandler>>));
+        let observed_root = root.clone();
         let services = crate::test_stubs::mock_services(|protocols, _, timers| {
             protocols.expect_install_interface().returning(|handle, _, _| Ok(handle.unwrap()));
-            protocols.expect_uninstall_interface().returning(|_, _, _| {
-                Err(patina::component::service::uefi_services::protocol::ProtocolError::AccessDenied)
+            protocols.expect_uninstall_interface().returning_st(move |_, _, _| {
+                // SAFETY: ControllerDriver retains the fixture's handler throughout this uninstall attempt.
+                let handler = unsafe { observed_root.get().unwrap().as_ref() };
+                let state = handler.state.try_lock().expect("uninstall must run without the state lock");
+                assert!(state.absolute_pointer.is_none());
+                if !failure.replace(true) {
+                    Err(patina::component::service::uefi_services::protocol::ProtocolError::AccessDenied)
+                } else {
+                    Ok(())
+                }
             });
             timers.expect_create_timer_event_no_notify().never();
         });
         let receiver = receiver_for_test(services);
-        let root = receiver.root;
-        let context = receiver.absolute_pointer.unwrap();
-        drop(receiver);
-        // SAFETY: failed uninstall retains both allocations. No actual firmware owns them in this mock.
-        unsafe {
-            assert!(!root.as_ref().state.lock().state_changed);
-            drop(Box::from_raw(context));
-            drop(Box::from_raw(root.as_ptr()));
-        }
+        root.set(Some(receiver.root));
+        assert_eq!(receiver.harness.stop(), efi::Status::ACCESS_DENIED);
+        assert_eq!(receiver.harness.driver.controllers(), alloc::vec![crate::test_stubs::test_handle(2)]);
+        assert!(receiver.state.lock().absolute_pointer.is_some());
+        assert_eq!(receiver.harness.stop(), efi::Status::SUCCESS);
+    }
+
+    #[test]
+    fn constructor_rolls_back_a_failed_install_with_pending_wait_event_cleanup() {
+        let fixture = TestPointer::new(crate::test_stubs::mock_services(|_, _, _| {}));
+        let closes = alloc::rc::Rc::new(core::cell::Cell::new(0));
+        let counted = closes.clone();
+        let services = crate::test_stubs::mock_services(|protocols, events, _| {
+            protocols.expect_install_interface().returning(|_, _, _| {
+                Err(patina::component::service::uefi_services::protocol::ProtocolError::AccessDenied)
+            });
+            protocols
+                .expect_uninstall_interface()
+                .times(1)
+                .returning(|_, _, _| Err(patina::component::service::uefi_services::protocol::ProtocolError::NotFound));
+            events.expect_close_event().returning_st(move |_| {
+                counted.set(counted.get() + 1);
+                if counted.get() == 1 {
+                    Err(patina::component::service::uefi_services::event::EventError::InvalidParameter)
+                } else {
+                    Ok(())
+                }
+            });
+        });
+        let mut hid_io = crate::hid_io::MockHidIo::new();
+        hid_io.expect_get_report_descriptor().returning(|| {
+            Ok(descriptor_with_fields(
+                alloc::vec![ReportField::Variable(absolute_field(GENERIC_DESKTOP_X, 0..8, 255))],
+                8,
+            ))
+        });
+        let result =
+            PointerHidHandler::new(services, crate::test_stubs::test_handle(2), &hid_io, fixture.controller_ref());
+        assert!(matches!(result, Err(efi::Status::ACCESS_DENIED)));
+        assert_eq!(closes.get(), 2);
     }
 
     #[test]
     fn receiver_retains_handler_on_event_close_failure() {
+        let failed = alloc::rc::Rc::new(core::cell::Cell::new(false));
+        let failure = failed.clone();
         let services = crate::test_stubs::mock_services(|protocols, events, timers| {
             protocols.expect_install_interface().returning(|handle, _, _| Ok(handle.unwrap()));
             protocols.expect_uninstall_interface().returning(|_, _, _| Ok(()));
             timers.expect_create_timer_event_no_notify().never();
-            events
-                .expect_close_event()
-                .returning(|_| Err(patina::component::service::uefi_services::event::EventError::InvalidParameter));
+            events.expect_close_event().returning_st(move |_| {
+                if !failure.replace(true) {
+                    Err(patina::component::service::uefi_services::event::EventError::InvalidParameter)
+                } else {
+                    Ok(())
+                }
+            });
         });
         let receiver = receiver_for_test(services);
-        let root = receiver.root;
-        let context = receiver.absolute_pointer.unwrap();
-        drop(receiver);
-        // SAFETY: failed event close retains both allocations. No actual firmware owns them in this mock.
-        unsafe {
-            assert!(!root.as_ref().state.lock().state_changed);
-            drop(Box::from_raw(context));
-            drop(Box::from_raw(root.as_ptr()));
-        }
+        assert_eq!(receiver.harness.stop(), efi::Status::INVALID_PARAMETER);
+        assert_eq!(receiver.harness.driver.controllers(), alloc::vec![crate::test_stubs::test_handle(2)]);
+        assert!(receiver.state.lock().absolute_pointer.is_some());
+        assert_eq!(receiver.harness.stop(), efi::Status::SUCCESS);
     }
 
-    // --- PointerState handler tests ---
+    // --- PointerProcessor handler tests ---
 
     #[test]
     fn reset_sets_center_and_clears_state() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         state.current_state.current_x = 100;
         state.state_changed = true;
         state.contact_count = Some(5);
@@ -525,92 +638,79 @@ mod test {
 
     #[test]
     fn axis_handler_updates_absolute_x() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         // 8-bit field at bits 0..8, logical range 0..255
         let field = absolute_field(GENERIC_DESKTOP_X, 0..8, 255);
         // Report value 128 → projects to 514 on 0..1024 axis (128/255 * 1024 ≈ 514)
         let report = [128u8];
 
-        state.axis_handler(&field, &report);
-
-        assert!(state.state_changed);
+        assert!(PointerProcessor::axis_handler(&mut state.current_state, &field, &report));
         assert_eq!(state.current_state.current_x, 514);
     }
 
     #[test]
     fn axis_handler_updates_absolute_y() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         let field = absolute_field(GENERIC_DESKTOP_Y, 0..8, 255);
         let report = [0u8];
 
-        state.axis_handler(&field, &report);
-
-        assert!(state.state_changed);
+        assert!(PointerProcessor::axis_handler(&mut state.current_state, &field, &report));
         assert_eq!(state.current_state.current_y, 0);
     }
 
     #[test]
     fn axis_handler_updates_relative_z() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         // 8-bit signed relative field, range -127..127
         let field = relative_field(GENERIC_DESKTOP_Z, 0..8, -127, 127);
         // Report value 10 (relative)
         let report = [10u8];
 
-        state.axis_handler(&field, &report);
-
-        assert!(state.state_changed);
+        assert!(PointerProcessor::axis_handler(&mut state.current_state, &field, &report));
         assert_eq!(state.current_state.current_z, 10);
     }
 
     #[test]
     fn same_value_does_not_set_state_changed() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         let field = absolute_field(GENERIC_DESKTOP_X, 0..8, 255);
         // Value that maps to CENTER (512)
         let report = [128u8];
-        state.axis_handler(&field, &report);
-        assert!(state.state_changed);
+        assert!(PointerProcessor::axis_handler(&mut state.current_state, &field, &report));
 
-        // Reset flag and send same value again.
-        state.state_changed = false;
-        state.axis_handler(&field, &report);
-        assert!(!state.state_changed);
+        // Send the same value again.
+        assert!(!PointerProcessor::axis_handler(&mut state.current_state, &field, &report));
     }
 
     #[test]
     fn button_handler_sets_button_bit() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         // Button 1 (usage 0x00090001): 1-bit field at bit 0
         let field = absolute_field(BUTTON_MIN, 0..1, 1);
         let report = [0x01u8];
 
-        state.button_handler(&field, &report);
-
-        assert!(state.state_changed);
+        assert!(PointerProcessor::button_handler(&mut state.current_state, &field, &report));
         assert_eq!(state.current_state.active_buttons, 1);
     }
 
     #[test]
     fn button_handler_clears_button_bit() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         state.current_state.active_buttons = 1;
         let field = absolute_field(BUTTON_MIN, 0..1, 1);
         let report = [0x00u8];
 
-        state.button_handler(&field, &report);
-
-        assert!(state.state_changed);
+        assert!(PointerProcessor::button_handler(&mut state.current_state, &field, &report));
         assert_eq!(state.current_state.active_buttons, 0);
     }
 
     #[test]
     fn contact_count_handler_sets_contact_count() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         let field = absolute_field(DIGITIZER_CONTACT_COUNT, 0..8, 255);
         let report = [3u8];
 
-        state.contact_count_handler(&field, &report);
+        PointerProcessor::contact_count_handler(&mut state.contact_count, &field, &report);
 
         assert_eq!(state.contact_count, Some(3));
     }
@@ -655,7 +755,7 @@ mod test {
         processor.process_descriptor(descriptor).unwrap();
 
         let report_data = processor.input_reports.values().next().unwrap();
-        let first_usage: u32 = report_data.relevant_fields[0].field.usage.into();
+        let first_usage: u32 = report_data.relevant_fields[0].usage.into();
         assert_eq!(first_usage, DIGITIZER_CONTACT_COUNT);
     }
 
@@ -726,9 +826,8 @@ mod test {
         let descriptor = descriptor_with_fields(fields, 8);
         processor.process_descriptor(descriptor).unwrap();
 
-        let mut state = PointerState::new();
-        processor.process_report(&[], &mut state);
-        assert!(!state.state_changed);
+        processor.process_report(&[]);
+        assert!(!processor.state_changed);
     }
 
     #[test]
@@ -737,14 +836,43 @@ mod test {
         let fields = alloc::vec![
             ReportField::Variable(absolute_field(GENERIC_DESKTOP_X, 0..8, 255)),
             ReportField::Variable(absolute_field(GENERIC_DESKTOP_Y, 8..16, 255)),
+            ReportField::Variable(absolute_field(BUTTON_MIN, 16..17, 1)),
+            ReportField::Variable(absolute_field(DIGITIZER_SWITCH_MIN + 1, 17..18, 1)),
         ];
-        let descriptor = descriptor_with_fields(fields, 16);
+        let descriptor = descriptor_with_fields(fields, 18);
         processor.process_descriptor(descriptor).unwrap();
 
-        let mut state = PointerState::new();
-        processor.process_report(&[128, 64], &mut state);
-        assert!(state.state_changed);
-        assert_ne!(state.current_state.current_x, CENTER);
+        processor.process_report(&[128, 64, 3]);
+        assert!(processor.state_changed);
+        assert_ne!(processor.current_state.current_x, CENTER);
+        assert_eq!(processor.current_state.active_buttons, 3);
+
+        processor.state_changed = false;
+        processor.process_report(&[128, 64, 0]);
+        assert_eq!(processor.current_state.active_buttons, 0);
+        assert!(processor.state_changed);
+    }
+
+    #[test]
+    fn process_report_latches_changes_across_fields_and_reports() {
+        let mut processor = PointerProcessor::new();
+        processor
+            .process_descriptor(descriptor_with_fields(
+                alloc::vec![
+                    ReportField::Variable(absolute_field(GENERIC_DESKTOP_X, 0..8, 255)),
+                    ReportField::Variable(absolute_field(GENERIC_DESKTOP_X, 8..16, 255)),
+                ],
+                16,
+            ))
+            .unwrap();
+        processor.current_state.current_x = 0;
+
+        processor.process_report(&[255, 0]);
+        assert_eq!(processor.current_state.current_x, 0);
+        assert!(processor.state_changed);
+
+        processor.process_report(&[0, 0]);
+        assert!(processor.state_changed);
     }
 
     #[test]
@@ -765,10 +893,9 @@ mod test {
         };
         processor.process_descriptor(descriptor).unwrap();
 
-        let mut state = PointerState::new();
         // Report with wrong report ID (0x02)
-        processor.process_report(&[0x02, 128], &mut state);
-        assert!(!state.state_changed);
+        processor.process_report(&[0x02, 128]);
+        assert!(!processor.state_changed);
     }
 
     #[test]
@@ -778,10 +905,9 @@ mod test {
         let descriptor = descriptor_with_fields(fields, 8);
         processor.process_descriptor(descriptor).unwrap();
 
-        let mut state = PointerState::new();
         // Send 2 bytes when only 1 expected — should still process
-        processor.process_report(&[128, 0], &mut state);
-        assert!(state.state_changed);
+        processor.process_report(&[128, 0]);
+        assert!(processor.state_changed);
     }
 
     #[test]
@@ -796,10 +922,16 @@ mod test {
         let descriptor = descriptor_with_fields(fields, 24);
         processor.process_descriptor(descriptor).unwrap();
 
-        let mut state = PointerState::new();
         // Contact count = 1 → only first X field should be processed
-        processor.process_report(&[1, 200, 50], &mut state);
-        assert!(state.state_changed);
+        processor.process_report(&[1, 200, 50]);
+        assert!(processor.state_changed);
+        assert_eq!(processor.current_state.current_x, AXIS_RESOLUTION * 200 / 255);
+
+        processor.process_report(&[0, 50, 250]);
+        assert_eq!(processor.current_state.current_x, AXIS_RESOLUTION * 200 / 255);
+
+        processor.process_report(&[2, 50, 250]);
+        assert_eq!(processor.current_state.current_x, AXIS_RESOLUTION * 250 / 255);
     }
 
     #[test]
@@ -820,10 +952,9 @@ mod test {
         };
         processor.process_descriptor(descriptor).unwrap();
 
-        let mut state = PointerState::new();
         // Report with correct report ID (0x01) + data
-        processor.process_report(&[0x01, 200], &mut state);
-        assert!(state.state_changed);
+        processor.process_report(&[0x01, 200]);
+        assert!(processor.state_changed);
     }
 
     #[test]
@@ -844,53 +975,47 @@ mod test {
         };
         processor.process_descriptor(descriptor).unwrap();
 
-        let mut state = PointerState::new();
         // Only report ID byte, no data
-        processor.process_report(&[0x01], &mut state);
-        assert!(!state.state_changed);
+        processor.process_report(&[0x01]);
+        assert!(!processor.state_changed);
     }
 
     #[test]
     fn axis_handler_ignores_unknown_usage() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         // Usage that's not X, Y, Z, or Wheel
         let field = absolute_field(0x00010099, 0..8, 255);
-        state.axis_handler(&field, &[128]);
-        assert!(!state.state_changed);
+        assert!(!PointerProcessor::axis_handler(&mut state.current_state, &field, &[128]));
     }
 
     #[test]
     fn axis_handler_wheel_updates_z() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         let field = relative_field(GENERIC_DESKTOP_WHEEL, 0..8, -127, 127);
-        state.axis_handler(&field, &[5]);
-        assert!(state.state_changed);
+        assert!(PointerProcessor::axis_handler(&mut state.current_state, &field, &[5]));
         assert_eq!(state.current_state.current_z, 5);
     }
 
     #[test]
     fn button_handler_digitizer_switch_sets_bit() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         let field = absolute_field(DIGITIZER_SWITCH_MIN, 0..1, 1);
-        state.button_handler(&field, &[0x01]);
-        assert!(state.state_changed);
+        assert!(PointerProcessor::button_handler(&mut state.current_state, &field, &[0x01]));
         assert_eq!(state.current_state.active_buttons, 1);
     }
 
     #[test]
     fn button_handler_ignores_unknown_usage() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         let field = absolute_field(0x00990001, 0..1, 1);
-        state.button_handler(&field, &[0x01]);
-        assert!(!state.state_changed);
+        assert!(!PointerProcessor::button_handler(&mut state.current_state, &field, &[0x01]));
     }
 
     #[test]
     fn button_handler_shift_exceeding_u32_bits_is_ignored() {
-        let mut state = PointerState::new();
+        let mut state = PointerProcessor::new();
         // BUTTON_MAX has a shift of BUTTON_MAX - BUTTON_MIN which could be large
         let field = absolute_field(BUTTON_MIN + 33, 0..1, 1);
-        state.button_handler(&field, &[0x01]);
-        assert!(!state.state_changed);
+        assert!(!PointerProcessor::button_handler(&mut state.current_state, &field, &[0x01]));
     }
 }

@@ -31,10 +31,8 @@ use patina::{
         service::{
             Service,
             uefi_services::{
-                event::EventServices,
-                protocol::{ProtocolServices, ProtocolServicesExt},
-                timer_event::TimerEventServices,
-                tpl::TplServices,
+                controller_driver::install_controller_driver, event::EventServices, protocol::ProtocolServices,
+                timer_event::TimerEventServices, tpl::TplServices,
             },
         },
     },
@@ -69,7 +67,7 @@ fn install_usb_hid_driver_binding(
     timers: Service<dyn TimerEventServices>,
     tpl: Service<dyn TplServices>,
 ) -> Result<()> {
-    protocols.install_driver_binding(driver::UsbHidDriver::new(protocols, events, timers, tpl))?;
+    install_controller_driver(protocols, tpl, driver::UsbHidDriver::new(protocols, events, timers, tpl))?;
     Ok(())
 }
 

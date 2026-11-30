@@ -14,8 +14,16 @@ use r_efi::efi::protocols::usb_io;
 use patina::{
     component::service::{
         Service,
-        uefi_services::{event::Event, timer_event::TimerEventServices, tpl::TplServices},
+        uefi_services::{
+            controller_driver::ControllerStateRef,
+            event::{Event, EventServices},
+            protocol::{InstalledProtocol, ProtocolError, ProtocolServices, ProtocolServicesExt},
+            timer_event::{TimerEventServices, TimerType},
+            tpl::TplServices,
+        },
     },
+    error::EfiError,
+    protocol::ProtocolInterface,
     uefi::tpl_mutex::TplMutex,
     vendor_protocols::hid_io::{HidIoProtocol, HidIoReportCallback},
 };
@@ -37,17 +45,19 @@ pub struct ReportCallbackState {
 
 /// Mutable state shared by protocol entry points and interrupt/recovery callbacks.
 #[derive(Default)]
-pub(crate) struct UsbHidState {
+pub(crate) struct UsbHidMutableState {
+    pub(crate) protocol: Option<InstalledProtocol<UsbHidDevice>>,
     pub(crate) report_callback: ReportCallbackState,
     /// Armed on transfer errors to re-submit the interrupt transfer after a delay.
     pub(crate) recovery_event: Option<Event>,
+    pub(crate) transfer_active: bool,
+    pub(crate) unregistering: bool,
 }
 
-/// Per-device context for a USB HID device managed by this driver.
+/// Installed HidIo interface for a ControllerDriver-managed USB HID controller.
 ///
-/// Allocated on the heap during driver binding `start` and freed during
-/// driver binding `stop`. The `hid_io` field is installed as a protocol
-/// interface on the controller handle.
+/// Carries only a controller reference; ControllerDriver owns the actual device context.
+/// Its owned installation is released during Stop after interrupt callbacks are cancelled.
 ///
 /// Published accesses only form shared references. State guards must be released
 /// before USB operations or report callbacks, which can re-enter the device.
@@ -56,15 +66,75 @@ pub struct UsbHidDevice {
     // Note: a direct cast is used to recover the UsbHidDevice pointer from the HidIoProtocol pointer, so hid_io must be
     // the first field.
     pub hid_io: HidIoProtocol,
-    pub usb_io: *mut usb_io::Protocol,
-    pub descriptors: UsbHidDescriptors,
-    /// Timer event services used to arm the delayed error recovery timer.
-    pub(crate) timer_services: Service<dyn TimerEventServices>,
+    pub(crate) controller_ref: ControllerStateRef<crate::driver::UsbHidDriver>,
+}
+
+/// Shared service handles, not separate service instances or mutable controller data.
+#[derive(Clone, Copy)]
+pub(crate) struct UsbHidServices {
+    pub(crate) protocols: Service<dyn ProtocolServices>,
+    pub(crate) events: Service<dyn EventServices>,
+    pub(crate) timers: Service<dyn TimerEventServices>,
+}
+
+/// Complete per-controller state owned by ControllerDriver, separate from the published ABI wrapper.
+pub struct UsbHidControllerState {
+    pub(crate) descriptors: UsbHidDescriptors,
+    pub(crate) services: UsbHidServices,
     /// All published accesses use shared references; mutable state is protected at TPL_NOTIFY.
-    pub(crate) state: TplMutex<UsbHidState, Service<dyn TplServices>>,
+    pub(crate) mutable: TplMutex<UsbHidMutableState, Service<dyn TplServices>>,
+}
+
+impl UsbHidControllerState {
+    pub(crate) fn shutdown(&self, usb_io: &usb_io::Protocol) -> Result<(), ProtocolError> {
+        if self.mutable.lock().transfer_active {
+            crate::interrupt_transfers::shutdown_async_interrupt_input_transfers(self, usb_io)
+                .map_err(|status| ProtocolError::from(EfiError::from(status)))?;
+        }
+        self.release_resources()
+    }
+
+    fn release_resources(&self) -> Result<(), ProtocolError> {
+        // Never reclaim callback targets while a transfer may still reference them.
+        if self.mutable.lock().transfer_active {
+            return Err(ProtocolError::AccessDenied);
+        }
+        let event = self.mutable.lock().recovery_event;
+        if let Some(event) = event {
+            self.services
+                .timers
+                .set_timer(event, TimerType::Cancel)
+                .map_err(|error| ProtocolError::from(EfiError::from(error)))?;
+            self.services.events.close_event(event).map_err(|error| ProtocolError::from(EfiError::from(error)))?;
+            self.mutable.lock().recovery_event = None;
+        }
+        let protocol = self.mutable.lock().protocol.take();
+        if let Some(protocol) = protocol {
+            match self.services.protocols.uninstall_protocol(protocol) {
+                Ok(protocol) => drop(protocol),
+                Err((error, protocol)) => {
+                    self.mutable.lock().protocol = Some(protocol);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// SAFETY: the repr(C) allocation starts with the canonical HidIo interface.
+unsafe impl ProtocolInterface for UsbHidDevice {
+    const PROTOCOL_GUID: patina::BinaryGuid = patina::vendor_protocols::hid_io::HID_IO_PROTOCOL_GUID;
 }
 
 impl UsbHidDevice {
+    pub(crate) fn with_controller<R>(
+        &self,
+        operation: impl FnOnce(&UsbHidControllerState, &usb_io::Protocol) -> R,
+    ) -> Result<R, r_efi::efi::Status> {
+        self.controller_ref.with_shared_protocol(operation).map_err(|error| patina::error::EfiError::from(error).into())
+    }
+
     /// Recovers a raw pointer to the `UsbHidDevice` from a pointer to its `hid_io` field.
     ///
     /// This is a pure pointer cast (no dereference) and is therefore safe. The
@@ -80,33 +150,52 @@ impl UsbHidDevice {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::hid_io_impl;
-    use alloc::boxed::Box;
-    use patina::component::service::uefi_services::timer_event::MockTimerEventServices;
+    use crate::test_stubs::{TestDevice, controller_usb_io_stub};
 
     #[test]
     fn from_hid_io_protocol_recovers_device() {
-        let device = Box::new(UsbHidDevice {
-            hid_io: hid_io_impl::new_hid_io_protocol(),
-            usb_io: core::ptr::null_mut(),
-            descriptors: UsbHidDescriptors {
-                interface_descriptor: crate::usb_hid_defs::empty_usb_interface_descriptor(),
-                int_in_endpoint_descriptor: crate::usb_hid_defs::empty_usb_endpoint_descriptor(),
-                report_descriptor: Vec::new(),
-            },
-            timer_services: Service::mock(Box::new(MockTimerEventServices::new())),
-            state: TplMutex::new(
-                crate::test_stubs::mock_tpl_services(),
-                patina::uefi::boot_services::tpl::Tpl::NOTIFY,
-                UsbHidState::default(),
-            ),
-        });
-
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let usb = controller_usb_io_stub();
+        let device = TestDevice::new(&usb, Vec::new());
+        let hid_io_ptr = device.hid_io();
         let recovered = UsbHidDevice::from_hid_io_protocol(hid_io_ptr);
-        assert_eq!(recovered as usize, &*device as *const _ as usize);
+        assert_eq!(recovered.cast_const(), device.wrapper());
+    }
 
-        // Prevent drop from double-freeing the leaked box.
-        core::mem::forget(device);
+    #[test]
+    fn dropping_controller_state_does_not_invoke_firmware_cleanup() {
+        use patina::component::service::uefi_services::{
+            event::MockEventServices, protocol::MockProtocolServices, timer_event::MockTimerEventServices,
+        };
+        let mut protocols = MockProtocolServices::new();
+        protocols.expect_uninstall_interface().never();
+        let mut events = MockEventServices::new();
+        events.expect_close_event().never();
+        let mut timers = MockTimerEventServices::new();
+        timers.expect_set_timer().never();
+        let services = UsbHidServices {
+            protocols: Service::mock(alloc::boxed::Box::new(protocols)),
+            events: Service::mock(alloc::boxed::Box::new(events)),
+            timers: Service::mock(alloc::boxed::Box::new(timers)),
+        };
+        for transfer_active in [false, true] {
+            let state = UsbHidControllerState {
+                descriptors: UsbHidDescriptors {
+                    interface_descriptor: crate::usb_hid_defs::empty_usb_interface_descriptor(),
+                    int_in_endpoint_descriptor: crate::usb_hid_defs::empty_usb_endpoint_descriptor(),
+                    report_descriptor: Vec::new(),
+                },
+                services,
+                mutable: TplMutex::new(
+                    crate::test_stubs::mock_tpl_services(),
+                    patina::uefi::boot_services::tpl::Tpl::NOTIFY,
+                    UsbHidMutableState {
+                        transfer_active,
+                        recovery_event: Event::from_raw(core::ptr::without_provenance_mut(0x42)),
+                        ..Default::default()
+                    },
+                ),
+            };
+            drop(state);
+        }
     }
 }

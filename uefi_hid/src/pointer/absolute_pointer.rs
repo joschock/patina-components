@@ -9,12 +9,14 @@
 //! SPDX-License-Identifier: Apache-2.0
 //!
 use alloc::boxed::Box;
+use core::ptr::NonNull;
 
 use r_efi::{efi, protocols};
 
 use hidparser::report_data_types::Usage;
 
 use patina::component::service::uefi_services::{
+    controller_driver::ControllerStateRef,
     event::{Event, EventServicesExt, Tpl},
     handle::Handle,
     protocol::ProtocolPtr,
@@ -22,14 +24,12 @@ use patina::component::service::uefi_services::{
 
 use super::{
     AXIS_RESOLUTION, BUTTON_MAX, BUTTON_MIN, DIGITIZER_SWITCH_MAX, DIGITIZER_SWITCH_MIN, GENERIC_DESKTOP_WHEEL,
-    GENERIC_DESKTOP_X, GENERIC_DESKTOP_Y, GENERIC_DESKTOP_Z, PointerHidHandler,
+    GENERIC_DESKTOP_X, GENERIC_DESKTOP_Y, GENERIC_DESKTOP_Z, PointerHidHandler, PointerProcessor, with_pointer,
 };
 use crate::{HidServices, to_status};
 
-/// FFI context
-/// # Safety
-/// The handler must outlive this context and be accessed only through shared references derived from its root
-/// pointer. Mutable input state is protected by a TPL_NOTIFY mutex. If uninstall fails, both allocations stay alive.
+/// FFI context. Entry points resolve the ControllerDriver-owned handler through the controller reference.
+/// Its mutable input state is protected by a TPL_NOTIFY mutex.
 ///
 /// The absolute_pointer element must be the first element in the structure so that the full structure can be
 /// recovered by simple casting.
@@ -37,7 +37,7 @@ use crate::{HidServices, to_status};
 pub(crate) struct AbsolutePointerFfi {
     absolute_pointer: protocols::absolute_pointer::Protocol,
     services: HidServices,
-    pointer_handler: *const PointerHidHandler,
+    controller_ref: ControllerStateRef<crate::hid::HidDriver>,
 }
 
 impl Drop for AbsolutePointerFfi {
@@ -52,20 +52,22 @@ impl Drop for AbsolutePointerFfi {
 impl AbsolutePointerFfi {
     /// Installs the absolute pointer protocol. If successful, returns the installed context pointer, which must be
     /// passed to [`Self::uninstall`].
+    ///
+    /// The handler is borrowed only during installation; the context and callback retain the supplied controller reference.
     pub(crate) fn install(
         services: HidServices,
-        controller: Handle,
-        pointer_handler: *const PointerHidHandler,
+        controller_ref: ControllerStateRef<crate::hid::HidDriver>,
+        pointer_handler: &PointerHidHandler,
         mode: protocols::absolute_pointer::Mode,
-    ) -> Result<*mut Self, efi::Status> {
+    ) -> Result<NonNull<Self>, efi::Status> {
         let wait_for_input_event = services
             .events
             .on_wait_event(Tpl::Notify, move |event| {
-                Self::signal_if_input_available(services, pointer_handler, event);
+                Self::signal_if_input_available(services, controller_ref, event);
             })
             .map_err(to_status)?;
 
-        let pointer_ctx = Box::into_raw(Box::new(AbsolutePointerFfi {
+        let pointer_ctx = NonNull::new(Box::into_raw(Box::new(AbsolutePointerFfi {
             absolute_pointer: protocols::absolute_pointer::Protocol {
                 reset: Self::absolute_pointer_reset,
                 get_state: Self::absolute_pointer_get_state,
@@ -73,12 +75,13 @@ impl AbsolutePointerFfi {
                 wait_for_input: wait_for_input_event.as_raw(),
             },
             services,
-            pointer_handler,
-        }));
+            controller_ref,
+        })))
+        .expect("Box pointers are non-null");
 
-        let interface = ProtocolPtr::from_raw(pointer_ctx.cast()).expect("Box pointers are non-null");
+        let interface = ProtocolPtr::from_raw(pointer_ctx.as_ptr().cast()).expect("NonNull pointers are non-null");
         match services.protocols.install_interface(
-            Some(controller),
+            Some(controller_ref.controller()),
             protocols::absolute_pointer::PROTOCOL_GUID.into(),
             interface,
         ) {
@@ -86,41 +89,42 @@ impl AbsolutePointerFfi {
             Err(error) => {
                 if let Err(error) = services.events.close_event(wait_for_input_event) {
                     log::error!("Failed to close wait_for_input after install failure: {:?}", error);
+                    pointer_handler.state.lock().absolute_pointer = Some(pointer_ctx);
+                } else {
+                    // SAFETY: pointer_ctx was not published and its event is closed.
+                    drop(unsafe { Box::from_raw(pointer_ctx.as_ptr()) });
                 }
-                // SAFETY: pointer_ctx was created by Box::into_raw above and was not published.
-                drop(unsafe { Box::from_raw(pointer_ctx) });
                 Err(to_status(error))
             }
         }
     }
 
     // Initializes the absolute_pointer mode structure.
-    pub(super) fn initialize_mode(pointer_handler: &PointerHidHandler) -> protocols::absolute_pointer::Mode {
+    pub(super) fn initialize_mode(processor: &PointerProcessor) -> protocols::absolute_pointer::Mode {
         let mut mode: protocols::absolute_pointer::Mode = Default::default();
 
-        if pointer_handler.processor.supported_usages.contains(&Usage::from(GENERIC_DESKTOP_X)) {
+        if processor.supported_usages.contains(&Usage::from(GENERIC_DESKTOP_X)) {
             mode.absolute_max_x = AXIS_RESOLUTION;
             mode.absolute_min_x = 0;
         } else {
             log::warn!("No x-axis usages found in the report descriptor.");
         }
 
-        if pointer_handler.processor.supported_usages.contains(&Usage::from(GENERIC_DESKTOP_Y)) {
+        if processor.supported_usages.contains(&Usage::from(GENERIC_DESKTOP_Y)) {
             mode.absolute_max_y = AXIS_RESOLUTION;
             mode.absolute_min_y = 0;
         } else {
             log::warn!("No y-axis usages found in the report descriptor.");
         }
 
-        if pointer_handler.processor.supported_usages.contains(&Usage::from(GENERIC_DESKTOP_Z))
-            || pointer_handler.processor.supported_usages.contains(&Usage::from(GENERIC_DESKTOP_WHEEL))
+        if processor.supported_usages.contains(&Usage::from(GENERIC_DESKTOP_Z))
+            || processor.supported_usages.contains(&Usage::from(GENERIC_DESKTOP_WHEEL))
         {
             mode.absolute_max_z = AXIS_RESOLUTION;
             mode.absolute_min_z = 0;
         }
 
-        let has_multiple_buttons = pointer_handler
-            .processor
+        let has_multiple_buttons = processor
             .supported_usages
             .iter()
             .filter(|x| matches!((**x).into(), BUTTON_MIN..=BUTTON_MAX | DIGITIZER_SWITCH_MIN..=DIGITIZER_SWITCH_MAX))
@@ -138,48 +142,49 @@ impl AbsolutePointerFfi {
     pub(crate) fn uninstall(
         services: HidServices,
         controller: Handle,
-        pointer_ctx: *mut Self,
+        pointer_ctx: NonNull<Self>,
     ) -> Result<(), efi::Status> {
-        let interface = ProtocolPtr::from_raw(pointer_ctx.cast()).ok_or(efi::Status::INVALID_PARAMETER)?;
+        let interface = ProtocolPtr::from_raw(pointer_ctx.as_ptr().cast()).expect("NonNull pointers are non-null");
         if let Err(error) = services.protocols.uninstall_interface(
             controller,
             protocols::absolute_pointer::PROTOCOL_GUID.into(),
             interface,
-        ) {
+        ) && error != patina::component::service::uefi_services::protocol::ProtocolError::NotFound
+        {
             log::error!("Failed to uninstall absolute_pointer interface: {:?}", error);
-            // The caller must retain the handler while this context is still installed.
+            // The protocol is still installed, so the context stays allocated for retry.
             return Err(to_status(error));
         }
 
         // SAFETY: pointer_ctx remains allocated until its event is closed.
-        let context = unsafe { &*pointer_ctx };
+        let context = unsafe { pointer_ctx.as_ref() };
         if let Some(event) = Event::from_raw(context.absolute_pointer.wait_for_input)
             && let Err(error) = services.events.close_event(event)
         {
             log::error!("Failed to close absolute_pointer.wait_for_input event: {:?}", error);
-            // Leave pointer_ctx allocated while the event can still reference it.
+            // Retain the context's event handle for retry.
             return Err(to_status(error));
         }
 
         // SAFETY: the protocol is uninstalled and its event is closed, so no shared accesses remain.
-        drop(unsafe { Box::from_raw(pointer_ctx) });
+        drop(unsafe { Box::from_raw(pointer_ctx.as_ptr()) });
         Ok(())
     }
 
     /// Signals `event` if pointer input is available.
     ///
     /// This is the notify logic for the wait_for_input event.
-    fn signal_if_input_available(services: HidServices, pointer_handler: *const PointerHidHandler, event: Event) {
-        // SAFETY: pointer_handler validity is ensured by the protocol lifecycle.
-        if let Some(pointer_handler) = unsafe { pointer_handler.as_ref() } {
-            if pointer_handler.state.lock().state_changed
-                && let Err(error) = services.events.signal_event(event)
-            {
+    fn signal_if_input_available(
+        services: HidServices,
+        controller: ControllerStateRef<crate::hid::HidDriver>,
+        event: Event,
+    ) {
+        let _ = with_pointer(controller, |pointer_handler| {
+            let state_changed = pointer_handler.state.lock().processor.state_changed;
+            if state_changed && let Err(error) = services.events.signal_event(event) {
                 log::error!("Failed to signal wait_for_input: {:?}", error);
             }
-        } else {
-            log::error!("absolute_pointer_wait_for_input invoked after pointer dropped.");
-        }
+        });
     }
 
     // Resets the pointer state — part of the absolute_pointer protocol interface.
@@ -193,14 +198,11 @@ impl AbsolutePointerFfi {
         // SAFETY: this is the first field of #[repr(C)] AbsolutePointerFfi, non-null (checked above).
         let context =
             unsafe { (this as *const AbsolutePointerFfi).as_ref() }.expect("context pointer should not be null");
-        // SAFETY: pointer_handler validity is ensured by the protocol lifecycle.
-        if let Some(pointer_handler) = unsafe { context.pointer_handler.as_ref() } {
+        with_pointer(context.controller_ref, |pointer_handler| {
             pointer_handler.state.lock().reset();
             efi::Status::SUCCESS
-        } else {
-            log::error!("absolute_pointer_reset invoked after pointer dropped.");
-            efi::Status::DEVICE_ERROR
-        }
+        })
+        .unwrap_or_else(|status| status)
     }
 
     // Returns the current pointer state — part of the absolute_pointer protocol interface.
@@ -215,9 +217,9 @@ impl AbsolutePointerFfi {
         // SAFETY: this is the first field of #[repr(C)] AbsolutePointerFfi, non-null (checked above).
         let context =
             unsafe { (this as *const AbsolutePointerFfi).as_ref() }.expect("context pointer should not be null");
-        // SAFETY: pointer_handler validity is ensured by the protocol lifecycle.
-        if let Some(pointer_handler) = unsafe { context.pointer_handler.as_ref() } {
-            let mut pointer_state = pointer_handler.state.lock();
+        with_pointer(context.controller_ref, |pointer_handler| {
+            let mut handler_state = pointer_handler.state.lock();
+            let pointer_state = &mut handler_state.processor;
             if pointer_state.state_changed {
                 // SAFETY: state is non-null (checked above), using write_unaligned to avoid any alignment issues.
                 unsafe {
@@ -228,10 +230,8 @@ impl AbsolutePointerFfi {
             } else {
                 efi::Status::NOT_READY
             }
-        } else {
-            log::error!("absolute_pointer_get_state invoked after pointer dropped.");
-            efi::Status::DEVICE_ERROR
-        }
+        })
+        .unwrap_or_else(|status| status)
     }
 }
 
@@ -254,10 +254,12 @@ mod test {
     };
 
     use super::*;
+    use crate::hid_io::HidReportReceiver;
+    use crate::pointer::test::TestPointer;
     use crate::{
         pointer::{
             AXIS_RESOLUTION, BUTTON_MIN, CENTER, GENERIC_DESKTOP_WHEEL, GENERIC_DESKTOP_X, GENERIC_DESKTOP_Y,
-            GENERIC_DESKTOP_Z, PointerHidHandler,
+            GENERIC_DESKTOP_Z,
         },
         test_stubs::{mock_services, test_event, test_handle},
     };
@@ -266,19 +268,17 @@ mod test {
         mock_services(|_, _, _| {})
     }
 
-    /// Builds a test AbsolutePointerFfi context wired to the given handler. The caller must ensure
-    /// `handler` outlives the returned context. The returned context has a null `wait_for_input`
-    /// event (not needed for callback unit tests) and a heap-allocated mode.
-    fn test_context(boot_services: HidServices, handler: &PointerHidHandler) -> AbsolutePointerFfi {
+    /// Builds a context using the fixture's controller reference, a null wait event, and a heap-allocated mode.
+    fn test_context(boot_services: HidServices, handler: &TestPointer) -> AbsolutePointerFfi {
         AbsolutePointerFfi {
             absolute_pointer: protocols::absolute_pointer::Protocol {
                 reset: AbsolutePointerFfi::absolute_pointer_reset,
                 get_state: AbsolutePointerFfi::absolute_pointer_get_state,
-                mode: Box::into_raw(Box::new(AbsolutePointerFfi::initialize_mode(handler))),
+                mode: Box::into_raw(Box::new(handler.initialize_mode())),
                 wait_for_input: ptr::null_mut(),
             },
             services: boot_services,
-            pointer_handler: handler,
+            controller_ref: handler.controller_ref(),
         }
     }
 
@@ -286,10 +286,9 @@ mod test {
 
     #[test]
     fn initialize_mode_sets_xy_axes() {
-        let boot_services = mock_boot_services();
-        let mut handler = PointerHidHandler::new_for_test(boot_services);
-        handler.processor.supported_usages.insert(Usage::from(GENERIC_DESKTOP_X));
-        handler.processor.supported_usages.insert(Usage::from(GENERIC_DESKTOP_Y));
+        let mut handler = PointerProcessor::new();
+        handler.supported_usages.insert(Usage::from(GENERIC_DESKTOP_X));
+        handler.supported_usages.insert(Usage::from(GENERIC_DESKTOP_Y));
 
         let mode = AbsolutePointerFfi::initialize_mode(&handler);
 
@@ -303,9 +302,8 @@ mod test {
 
     #[test]
     fn initialize_mode_sets_z_axis_for_z_usage() {
-        let boot_services = mock_boot_services();
-        let mut handler = PointerHidHandler::new_for_test(boot_services);
-        handler.processor.supported_usages.insert(Usage::from(GENERIC_DESKTOP_Z));
+        let mut handler = PointerProcessor::new();
+        handler.supported_usages.insert(Usage::from(GENERIC_DESKTOP_Z));
 
         let mode = AbsolutePointerFfi::initialize_mode(&handler);
 
@@ -315,9 +313,8 @@ mod test {
 
     #[test]
     fn initialize_mode_sets_z_axis_for_wheel_usage() {
-        let boot_services = mock_boot_services();
-        let mut handler = PointerHidHandler::new_for_test(boot_services);
-        handler.processor.supported_usages.insert(Usage::from(GENERIC_DESKTOP_WHEEL));
+        let mut handler = PointerProcessor::new();
+        handler.supported_usages.insert(Usage::from(GENERIC_DESKTOP_WHEEL));
 
         let mode = AbsolutePointerFfi::initialize_mode(&handler);
 
@@ -327,10 +324,9 @@ mod test {
 
     #[test]
     fn initialize_mode_sets_alt_active_for_multiple_buttons() {
-        let boot_services = mock_boot_services();
-        let mut handler = PointerHidHandler::new_for_test(boot_services);
-        handler.processor.supported_usages.insert(Usage::from(BUTTON_MIN));
-        handler.processor.supported_usages.insert(Usage::from(BUTTON_MIN + 1));
+        let mut handler = PointerProcessor::new();
+        handler.supported_usages.insert(Usage::from(BUTTON_MIN));
+        handler.supported_usages.insert(Usage::from(BUTTON_MIN + 1));
 
         let mode = AbsolutePointerFfi::initialize_mode(&handler);
 
@@ -339,9 +335,8 @@ mod test {
 
     #[test]
     fn initialize_mode_no_alt_active_for_single_button() {
-        let boot_services = mock_boot_services();
-        let mut handler = PointerHidHandler::new_for_test(boot_services);
-        handler.processor.supported_usages.insert(Usage::from(BUTTON_MIN));
+        let mut handler = PointerProcessor::new();
+        handler.supported_usages.insert(Usage::from(BUTTON_MIN));
 
         let mode = AbsolutePointerFfi::initialize_mode(&handler);
 
@@ -350,8 +345,7 @@ mod test {
 
     #[test]
     fn initialize_mode_no_usages_returns_zeroed_mode() {
-        let boot_services = mock_boot_services();
-        let handler = PointerHidHandler::new_for_test(boot_services);
+        let handler = PointerProcessor::new();
 
         let mode = AbsolutePointerFfi::initialize_mode(&handler);
 
@@ -372,12 +366,12 @@ mod test {
     #[test]
     fn reset_clears_state() {
         let boot_services = mock_boot_services();
-        let handler = PointerHidHandler::new_for_test(boot_services);
+        let handler = TestPointer::new(boot_services);
         // Set up some non-default state.
         {
             let mut state = handler.state.lock();
-            state.current_state.current_x = 100;
-            state.state_changed = true;
+            state.processor.current_state.current_x = 100;
+            state.processor.state_changed = true;
         }
 
         let mut ctx = test_context(boot_services, &handler);
@@ -385,14 +379,16 @@ mod test {
 
         assert_eq!(status, efi::Status::SUCCESS);
         let state = handler.state.lock();
-        assert_eq!(state.current_state.current_x, CENTER);
-        assert_eq!(state.current_state.current_y, CENTER);
-        assert!(!state.state_changed);
+        assert_eq!(state.processor.current_state.current_x, CENTER);
+        assert_eq!(state.processor.current_state.current_y, CENTER);
+        assert!(!state.processor.state_changed);
     }
 
     #[test]
-    fn reset_returns_device_error_after_pointer_dropped() {
+    fn reset_returns_device_error_when_pointer_unavailable() {
         let boot_services = mock_boot_services();
+        let handler = TestPointer::new(boot_services);
+        handler.begin_shutdown();
         let mut ctx = AbsolutePointerFfi {
             absolute_pointer: protocols::absolute_pointer::Protocol {
                 reset: AbsolutePointerFfi::absolute_pointer_reset,
@@ -401,7 +397,7 @@ mod test {
                 wait_for_input: ptr::null_mut(),
             },
             services: boot_services,
-            pointer_handler: ptr::null_mut(),
+            controller_ref: handler.controller_ref(),
         };
 
         let status = AbsolutePointerFfi::absolute_pointer_reset(&mut ctx.absolute_pointer as *mut _, false);
@@ -420,7 +416,7 @@ mod test {
     #[test]
     fn get_state_returns_invalid_parameter_on_null_state() {
         let boot_services = mock_boot_services();
-        let handler = PointerHidHandler::new_for_test(boot_services);
+        let handler = TestPointer::new(boot_services);
         let mut ctx = test_context(boot_services, &handler);
 
         let status =
@@ -431,7 +427,7 @@ mod test {
     #[test]
     fn get_state_returns_not_ready_when_unchanged() {
         let boot_services = mock_boot_services();
-        let handler = PointerHidHandler::new_for_test(boot_services);
+        let handler = TestPointer::new(boot_services);
         let mut ctx = test_context(boot_services, &handler);
         let mut state = protocols::absolute_pointer::State::default();
 
@@ -442,13 +438,13 @@ mod test {
     #[test]
     fn get_state_returns_state_and_clears_flag() {
         let boot_services = mock_boot_services();
-        let handler = PointerHidHandler::new_for_test(boot_services);
+        let handler = TestPointer::new(boot_services);
         {
             let mut state = handler.state.lock();
-            state.current_state.current_x = 200;
-            state.current_state.current_y = 300;
-            state.current_state.active_buttons = 1;
-            state.state_changed = true;
+            state.processor.current_state.current_x = 200;
+            state.processor.current_state.current_y = 300;
+            state.processor.current_state.active_buttons = 1;
+            state.processor.state_changed = true;
         }
 
         let mut ctx = test_context(boot_services, &handler);
@@ -462,12 +458,14 @@ mod test {
         assert_eq!(out_state.current_y, 300);
         assert_eq!(out_state.active_buttons, 1);
         // Flag should be cleared after read.
-        assert!(!handler.state.lock().state_changed);
+        assert!(!handler.state.lock().processor.state_changed);
     }
 
     #[test]
-    fn get_state_returns_device_error_after_pointer_dropped() {
+    fn get_state_returns_device_error_when_pointer_unavailable() {
         let boot_services = mock_boot_services();
+        let handler = TestPointer::new(boot_services);
+        handler.begin_shutdown();
         let mut ctx = AbsolutePointerFfi {
             absolute_pointer: protocols::absolute_pointer::Protocol {
                 reset: AbsolutePointerFfi::absolute_pointer_reset,
@@ -476,7 +474,7 @@ mod test {
                 wait_for_input: ptr::null_mut(),
             },
             services: boot_services,
-            pointer_handler: ptr::null_mut(),
+            controller_ref: handler.controller_ref(),
         };
 
         let status = AbsolutePointerFfi::absolute_pointer_get_state(
@@ -497,11 +495,11 @@ mod test {
             });
         });
 
-        let handler = PointerHidHandler::new_for_test(services);
-        handler.state.lock().state_changed = true;
+        let handler = TestPointer::new(services);
+        handler.state.lock().processor.state_changed = true;
 
         let ctx = test_context(services, &handler);
-        AbsolutePointerFfi::signal_if_input_available(ctx.services, ctx.pointer_handler, test_event(0x1234));
+        AbsolutePointerFfi::signal_if_input_available(ctx.services, ctx.controller_ref, test_event(0x1234));
         assert_eq!(SIGNALS.load(Ordering::SeqCst), 1);
     }
 
@@ -511,23 +509,22 @@ mod test {
             events.expect_signal_event().never();
         });
 
-        let handler = PointerHidHandler::new_for_test(services);
+        let handler = TestPointer::new(services);
         // state_changed defaults to false.
 
         let ctx = test_context(services, &handler);
-        AbsolutePointerFfi::signal_if_input_available(ctx.services, ctx.pointer_handler, test_event(0x1234));
+        AbsolutePointerFfi::signal_if_input_available(ctx.services, ctx.controller_ref, test_event(0x1234));
     }
 
     #[test]
-    fn signal_if_input_available_handles_dropped_pointer() {
+    fn signal_if_input_available_ignores_unavailable_pointer() {
         let services = mock_services(|_, events, _| {
             events.expect_signal_event().never();
         });
-        let handler = PointerHidHandler::new_for_test(services);
-        let mut ctx = test_context(services, &handler);
-        ctx.pointer_handler = ptr::null_mut();
-        // Should log an error but not panic.
-        AbsolutePointerFfi::signal_if_input_available(ctx.services, ctx.pointer_handler, test_event(0x1234));
+        let handler = TestPointer::new(services);
+        let ctx = test_context(services, &handler);
+        handler.begin_shutdown();
+        AbsolutePointerFfi::signal_if_input_available(ctx.services, ctx.controller_ref, test_event(0x1234));
     }
 
     // --- install/uninstall tests ---
@@ -553,31 +550,26 @@ mod test {
             protocols.expect_uninstall_interface().returning(|_, _, _| Ok(()));
             timers.expect_create_timer_event_no_notify().never();
         });
-        let handler = PointerHidHandler::new_for_test(services);
-        let ctx = AbsolutePointerFfi::install(
-            services,
-            test_handle(0x2),
-            &handler,
-            AbsolutePointerFfi::initialize_mode(&handler),
-        )
-        .unwrap();
+        let handler = TestPointer::new(services);
+        let ctx = AbsolutePointerFfi::install(services, handler.controller_ref(), &handler, handler.initialize_mode())
+            .unwrap();
         let mut notify = callback.borrow_mut().take().unwrap();
         notify(test_event(0x42));
         assert_eq!(signals.get(), 0);
-        handler.state.lock().state_changed = true;
+        handler.state.lock().processor.state_changed = true;
         notify(test_event(0x42));
         assert_eq!(signals.get(), 1);
-        handler.state.lock().state_changed = false;
+        handler.state.lock().processor.state_changed = false;
         notify(test_event(0x42));
         assert_eq!(signals.get(), 1);
         drop(notify);
         AbsolutePointerFfi::uninstall(services, test_handle(0x2), ctx).unwrap();
     }
 
-    /// Creates a leaked `AbsolutePointerFfi` box, simulating the state after a successful `install`. The caller is
-    /// responsible for ensuring the leaked allocation is cleaned up.
-    fn leaked_context(services: HidServices, handler: &PointerHidHandler) -> *mut AbsolutePointerFfi {
-        Box::into_raw(Box::new(AbsolutePointerFfi {
+    /// Allocates an `AbsolutePointerFfi` context, simulating the state after a successful `install`. The caller is
+    /// responsible for cleaning up the allocation.
+    fn leaked_context(services: HidServices, handler: &TestPointer) -> NonNull<AbsolutePointerFfi> {
+        NonNull::new(Box::into_raw(Box::new(AbsolutePointerFfi {
             absolute_pointer: protocols::absolute_pointer::Protocol {
                 reset: AbsolutePointerFfi::absolute_pointer_reset,
                 get_state: AbsolutePointerFfi::absolute_pointer_get_state,
@@ -585,8 +577,9 @@ mod test {
                 wait_for_input: test_event(0x42).as_raw(),
             },
             services,
-            pointer_handler: handler,
-        }))
+            controller_ref: handler.controller_ref(),
+        })))
+        .expect("Box pointers are non-null")
     }
 
     #[test]
@@ -607,17 +600,12 @@ mod test {
             });
         });
 
-        let handler = PointerHidHandler::new_for_test(services);
-        let ctx = AbsolutePointerFfi::install(
-            services,
-            test_handle(0x2),
-            &handler,
-            AbsolutePointerFfi::initialize_mode(&handler),
-        )
-        .unwrap();
+        let handler = TestPointer::new(services);
+        let ctx = AbsolutePointerFfi::install(services, handler.controller_ref(), &handler, handler.initialize_mode())
+            .unwrap();
 
         // SAFETY: Reclaiming the Box leaked by install.
-        drop(unsafe { Box::from_raw(ctx) });
+        drop(unsafe { Box::from_raw(ctx.as_ptr()) });
     }
 
     #[test]
@@ -627,13 +615,9 @@ mod test {
             protocols.expect_install_interface().never();
         });
 
-        let handler = PointerHidHandler::new_for_test(services);
-        let result = AbsolutePointerFfi::install(
-            services,
-            test_handle(0x2),
-            &handler,
-            AbsolutePointerFfi::initialize_mode(&handler),
-        );
+        let handler = TestPointer::new(services);
+        let result =
+            AbsolutePointerFfi::install(services, handler.controller_ref(), &handler, handler.initialize_mode());
         assert_eq!(result.err(), Some(efi::Status::UNSUPPORTED));
     }
 
@@ -649,15 +633,36 @@ mod test {
             });
         });
 
-        let handler = PointerHidHandler::new_for_test(services);
-        let result = AbsolutePointerFfi::install(
-            services,
-            test_handle(0x2),
-            &handler,
-            AbsolutePointerFfi::initialize_mode(&handler),
-        );
+        let handler = TestPointer::new(services);
+        let result =
+            AbsolutePointerFfi::install(services, handler.controller_ref(), &handler, handler.initialize_mode());
         assert_eq!(result.err(), Some(efi::Status::ACCESS_DENIED));
         assert_eq!(CLOSED.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_install_retains_wait_event_cleanup_for_shutdown_retry() {
+        let fail_close = Rc::new(Cell::new(true));
+        let failure = fail_close.clone();
+        let services = mock_services(|protocols, events, _| {
+            protocols.expect_install_interface().returning(|_, _, _| Err(ProtocolError::AccessDenied));
+            protocols.expect_uninstall_interface().returning(|_, _, _| Err(ProtocolError::NotFound));
+            events
+                .expect_close_event()
+                .returning_st(move |_| if failure.get() { Err(EventError::InvalidParameter) } else { Ok(()) });
+        });
+        let handler = TestPointer::new(services);
+        let result =
+            AbsolutePointerFfi::install(services, handler.controller_ref(), &handler, handler.initialize_mode());
+        assert_eq!(result.err(), Some(efi::Status::ACCESS_DENIED));
+        let context = handler.state.lock().absolute_pointer.unwrap();
+        // SAFETY: failed cleanup keeps the context and its owned mode allocated.
+        assert!(!unsafe { context.as_ref() }.absolute_pointer.mode.is_null());
+        assert_eq!(handler.shutdown(test_handle(2)), Err(efi::Status::INVALID_PARAMETER));
+        assert_eq!(handler.state.lock().absolute_pointer, Some(context));
+        fail_close.set(false);
+        assert_eq!(handler.shutdown(test_handle(2)), Ok(()));
+        assert!(handler.state.lock().absolute_pointer.is_none());
     }
 
     #[test]
@@ -676,7 +681,7 @@ mod test {
             });
         });
 
-        let handler = PointerHidHandler::new_for_test(services);
+        let handler = TestPointer::new(services);
         let ctx = leaked_context(services, &handler);
 
         assert_eq!(AbsolutePointerFfi::uninstall(services, test_handle(0x2), ctx), Ok(()));
@@ -689,17 +694,17 @@ mod test {
             protocols.expect_uninstall_interface().returning(|_, _, _| Err(ProtocolError::AccessDenied));
         });
 
-        let handler = PointerHidHandler::new_for_test(services);
+        let handler = TestPointer::new(services);
         let ctx = leaked_context(services, &handler);
 
         let result = AbsolutePointerFfi::uninstall(services, test_handle(0x2), ctx);
         assert_eq!(result, Err(efi::Status::ACCESS_DENIED));
 
         // SAFETY: ctx points to the still-live leaked context (uninstall failed).
-        assert_eq!(unsafe { &*ctx }.pointer_handler, &raw const handler);
+        assert_eq!(unsafe { ctx.as_ref() }.controller_ref.controller(), handler.controller_ref().controller());
 
         // SAFETY: Reclaiming the leaked context Box for cleanup.
-        drop(unsafe { Box::from_raw(ctx) });
+        drop(unsafe { Box::from_raw(ctx.as_ptr()) });
     }
 
     #[test]
@@ -709,7 +714,7 @@ mod test {
             events.expect_close_event().returning(|_| Err(EfiError::InvalidParameter.into()));
         });
 
-        let handler = PointerHidHandler::new_for_test(services);
+        let handler = TestPointer::new(services);
         let ctx = leaked_context(services, &handler);
 
         let result = AbsolutePointerFfi::uninstall(services, test_handle(0x2), ctx);

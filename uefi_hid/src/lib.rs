@@ -31,10 +31,8 @@ use patina::{
         service::{
             Service,
             uefi_services::{
-                event::EventServices,
-                protocol::{ProtocolServices, ProtocolServicesExt},
-                timer_event::TimerEventServices,
-                tpl::TplServices,
+                controller_driver::install_controller_driver, event::EventServices, protocol::ProtocolServices,
+                timer_event::TimerEventServices, tpl::TplServices,
             },
         },
     },
@@ -102,7 +100,7 @@ impl UefiHidComponent {
 ///
 /// Separated from the component entry point to allow testing with mock services.
 fn install_hid_driver_binding(services: HidServices) -> Result<()> {
-    services.protocols.install_driver_binding(hid::HidDriver::new(services))?;
+    install_controller_driver(services.protocols, services.tpl, hid::HidDriver::new(services))?;
     Ok(())
 }
 

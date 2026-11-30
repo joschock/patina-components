@@ -12,9 +12,11 @@
 //! 1. **Report callback** (any TPL): locks [`TplMutex`] at TPL_NOTIFY, pushes
 //!    raw bytes onto a [`Vec`], signals a TPL_CALLBACK event.
 //! 2. **Event handler** (TPL_CALLBACK): locks the same mutex, dequeues all
-//!    pending reports, then dispatches them to all receivers. The receivers are
-//!    owned by the event's notify closure, so they are only ever touched at
-//!    TPL_CALLBACK and are dropped when the event is closed.
+//!    pending reports, then dispatches to shared, controller-owned receivers without
+//!    the lock. Shared ControllerDriver access prevents Stop during dispatch. Reentrant drain
+//!    notifications defer to the active dispatcher, which also drains newly queued reports.
+//!
+//! Reports received before controller-state publication by ControllerDriver are discarded.
 //!
 //! ## Traits
 //!
@@ -30,34 +32,39 @@
 //!
 pub mod protocol;
 use alloc::{boxed::Box, vec::Vec};
-use core::{ffi::c_void, ptr::NonNull, slice::from_raw_parts};
+use core::{any::Any, ffi::c_void, mem::ManuallyDrop, slice::from_raw_parts};
 
 #[cfg(test)]
 use mockall::automock;
 use r_efi::efi;
 
-use self::protocol::{HID_IO_PROTOCOL_GUID, HidIoProtocol};
+#[cfg(test)]
+use self::protocol::HID_IO_PROTOCOL_GUID;
+use self::protocol::HidIoProtocol;
 use crate::HidServices;
 use hidparser::ReportDescriptor;
 use patina::{
     component::service::{
         Service,
         uefi_services::{
+            controller_driver::ControllerStateRef,
             event::{Event, EventServicesExt, Tpl as ServiceTpl},
             handle::Handle,
-            protocol::{OpenAttributes, ProtocolError},
             tpl::TplServices,
         },
     },
-    error::EfiError,
     uefi::{boot_services::tpl::Tpl, tpl_mutex::TplMutex},
 };
 
 /// Interface for logic that receives HID reports from a device.
 #[cfg_attr(test, automock)]
-pub trait HidReportReceiver {
+pub trait HidReportReceiver: Any {
     /// Passes an incoming report to the receiver for processing.
-    fn receive_report(&mut self, report: &[u8], hid_io: &dyn HidIo);
+    fn receive_report(&self, report: &[u8], hid_io: &dyn HidIo);
+    /// Releases this controller's published interfaces and events, retaining resources on failure for a later retry.
+    fn shutdown(&self, _controller: Handle) -> Result<(), efi::Status> {
+        Ok(())
+    }
 }
 
 /// Factory function that creates a fully initialized HidReportReceiver for a controller.
@@ -82,33 +89,78 @@ pub trait HidIo {
 
 /// State shared between the HidIo report callback and the TPL_CALLBACK drain event.
 ///
-/// Heap-allocated via [`Box`] for address stability and owned through a raw pointer by [`UefiHidIo`]. Because the
-/// report callback can preempt the drain event at a higher TPL, only shared references are ever formed once the
-/// queue is published; all mutation goes through interior mutability.
+/// Owned by the controller through a [`Box`]; its contents must not be moved or replaced while callbacks
+/// are registered. Because the report callback can preempt the drain event at a higher TPL, only shared
+/// references are ever formed once the queue is published; all mutation goes through interior mutability.
 struct ReportQueue {
     state: TplMutex<ReportQueueState, Service<dyn TplServices>>,
     /// Services used for signaling the drain event.
     services: HidServices,
+    controller: ControllerStateRef<crate::hid::HidDriver>,
+    receivers: Vec<Box<dyn HidReportReceiver>>,
 }
 
 #[derive(Default)]
 struct ReportQueueState {
     queue: Vec<Vec<u8>>,
+    /// Keeps reentrant notifications from dispatching another batch before the current one finishes.
+    dispatching: bool,
     /// TPL_CALLBACK event that drains the queue and dispatches reports to the receivers.
     process_queue_event: Option<Event>,
-    /// Set to `true` during drop if unregister_report_callback fails. Checked by
-    /// `report_callback` to bail early, preventing access to freed resources.
-    poisoned: bool,
+    /// Suppresses incoming reports from the beginning of teardown, including failed cleanup attempts.
+    shutting_down: bool,
+    callback_registered: bool,
+    shutdown_complete: bool,
 }
 
 impl ReportQueue {
-    fn new(services: HidServices) -> Self {
-        Self { state: TplMutex::new(services.tpl, Tpl::NOTIFY, ReportQueueState::default()), services }
+    fn new(services: HidServices, controller: ControllerStateRef<crate::hid::HidDriver>) -> Self {
+        Self {
+            state: TplMutex::new(services.tpl, Tpl::NOTIFY, ReportQueueState::default()),
+            services,
+            controller,
+            receivers: Vec::new(),
+        }
     }
 
     /// Removes and returns all pending reports.
+    #[cfg(test)]
     fn take_reports(&self) -> Vec<Vec<u8>> {
         core::mem::take(&mut self.state.lock().queue)
+    }
+
+    fn enqueue_report(&self, report: &[u8]) {
+        let event = {
+            let mut state = self.state.lock();
+            if state.shutting_down {
+                return;
+            }
+            state.queue.push(report.to_vec());
+            state.process_queue_event
+        };
+        if let Some(event) = event {
+            let _ = self.services.events.signal_event(event);
+        }
+    }
+
+    fn process_reports(&self, hid_io: &dyn HidIo) {
+        let mut reports = {
+            let mut state = self.state.lock();
+            if state.shutting_down || state.dispatching {
+                return;
+            }
+            state.dispatching = true;
+            core::mem::take(&mut state.queue)
+        };
+        loop {
+            dispatch_reports(&reports, &self.receivers, hid_io);
+            let mut state = self.state.lock();
+            if state.shutting_down || state.queue.is_empty() {
+                state.dispatching = false;
+                break;
+            }
+            reports = core::mem::take(&mut state.queue);
+        }
     }
 }
 
@@ -116,10 +168,10 @@ impl ReportQueue {
 ///
 /// Called from the TPL_CALLBACK drain event, ensuring that report processing happens at the lowest possible TPL
 /// regardless of the TPL the report was received at.
-fn dispatch_reports(reports: &[Vec<u8>], receivers: &mut [Box<dyn HidReportReceiver>], hid_io: &dyn HidIo) {
+fn dispatch_reports(reports: &[Vec<u8>], receivers: &[Box<dyn HidReportReceiver>], hid_io: &dyn HidIo) {
     log::trace!("dispatch_reports: dispatching {:?} queued reports", reports.len());
     for report in reports {
-        for receiver in receivers.iter_mut() {
+        for receiver in receivers {
             receiver.receive_report(report, hid_io);
         }
     }
@@ -131,125 +183,66 @@ fn dispatch_reports(reports: &[Vec<u8>], receivers: &mut [Box<dyn HidReportRecei
 ///
 /// Reports are buffered in a [`TplMutex`]-protected queue and processed at
 /// TPL_CALLBACK via a UEFI event, rather than inline from the producer's
-/// callback. The device is fully active from construction; teardown happens on
-/// drop.
+/// callback. Dispatch begins after controller-state publication by ControllerDriver; resources
+/// are released explicitly in Stop or failed-Start rollback.
 pub struct UefiHidIo {
-    hid_io: *const HidIoProtocol,
-    services: HidServices,
-    controller: Handle,
-    agent: Handle,
-    /// Owned allocation from `Box::into_raw`; freed in drop only if the report callback was unregistered.
-    report_queue: NonNull<ReportQueue>,
+    /// Stable callback context, retained if cleanup cannot revoke all external references.
+    report_queue: ManuallyDrop<Box<ReportQueue>>,
 }
 
 impl UefiHidIo {
-    /// Returns `Ok(())` if the given controller exposes the HidIo protocol and is not already managed by a driver.
-    ///
-    /// Opens HidIo `BY_DRIVER` (and immediately closes it) so that controllers already managed by this or another
-    /// driver are rejected, per the UEFI Driver Model `Supported()` convention.
-    pub fn supports(services: HidServices, agent: Handle, controller: Handle) -> Result<(), ProtocolError> {
-        services.protocols.open_interface(
-            controller,
-            HID_IO_PROTOCOL_GUID,
-            agent,
-            OpenAttributes::ByDriver { controller: Some(controller) },
-        )?;
-        Self::close_hid_io(services, agent, controller);
-        Ok(())
-    }
-
-    fn close_hid_io(services: HidServices, agent: Handle, controller: Handle) {
-        if let Err(error) =
-            services.protocols.close_interface(controller, HID_IO_PROTOCOL_GUID, agent, Some(controller))
-        {
-            log::error!("Unexpected error closing HidIo protocol: {error:?}");
+    pub(crate) fn receiver<T: Any>(&self) -> Option<&T> {
+        if self.report_queue.state.lock().shutting_down {
+            return None;
         }
+        self.report_queue.receivers.iter().find_map(|receiver| (receiver.as_ref() as &dyn Any).downcast_ref())
     }
 
-    /// Creates a new UefiHidIo bound to the given controller.
-    ///
-    /// Opens the device `by_driver`, runs each factory to create receivers (keeping
-    /// only those that succeed), creates the report queue, and registers the
-    /// protocol callback. Returns `UNSUPPORTED` if no receivers initialize
-    /// successfully. The device is released on drop.
-    pub fn new(
+    /// Initializes receivers and callbacks while ControllerDriver holds the controller's HidIo usage.
+    pub(crate) fn new(
         services: HidServices,
-        agent: Handle,
-        controller: Handle,
+        controller: ControllerStateRef<crate::hid::HidDriver>,
+        hid_io: &HidIoProtocol,
         receiver_factories: Vec<ReceiverFactory>,
     ) -> Result<Self, efi::Status> {
-        // Open BY_DRIVER to ensure exclusive access to the underlying protocol. It is closed explicitly on drop.
-        let hid_io = services
-            .protocols
-            .open_interface(
-                controller,
-                HID_IO_PROTOCOL_GUID,
-                agent,
-                OpenAttributes::ByDriver { controller: Some(controller) },
-            )
-            .map_err(|error| efi::Status::from(EfiError::from(error)))?
-            .as_raw() as *const HidIoProtocol;
-
-        // SAFETY: hid_io points to a protocol opened BY_DRIVER above; valid for our lifetime.
-        let hid_io_ref = unsafe { &*hid_io };
-
-        // Create receivers from factories, keeping only those that succeed.
-        let mut receivers: Vec<_> =
-            receiver_factories.into_iter().filter_map(|factory| factory(controller, hid_io_ref).ok()).collect();
-
-        if receivers.is_empty() {
-            // No receivers initialized — close the protocol and report unsupported.
-            log::trace!("UefiHidIo::new: no receivers initialized, returning UNSUPPORTED");
-            Self::close_hid_io(services, agent, controller);
-            return Err(efi::Status::UNSUPPORTED);
-        }
-
-        let receiver_count = receivers.len();
-        // Hand ownership to a raw pointer immediately; from here on the queue is only accessed through it.
-        let report_queue = NonNull::from(Box::leak(Box::new(ReportQueue::new(services))));
-
-        // The drain closure owns the receivers: they are only used at TPL_CALLBACK and are dropped when the event
-        // is closed, which happens before HidIo is closed.
-        let process_queue_event = services
-            .events
-            .on_event(ServiceTpl::Callback, move || {
-                // SAFETY: report_queue remains valid for the event's lifetime (the event is closed before the
-                // allocation is freed).
-                let reports = unsafe { report_queue.as_ref() }.take_reports();
-                // Any reports queued while dispatching re-signal this event, so none are missed.
-                // SAFETY: hid_io points to a protocol opened BY_DRIVER, which is closed only after this event.
-                dispatch_reports(&reports, &mut receivers, unsafe { &*hid_io });
-            })
-            .map_err(|error| {
-                // SAFETY: report_queue was allocated via Box above. Event creation failed and the report callback
-                // is not registered, so nothing else references it.
-                drop(unsafe { Box::from_raw(report_queue.as_ptr()) });
-                Self::close_hid_io(services, agent, controller);
-                efi::Status::from(EfiError::from(error))
-            })?;
-
-        // SAFETY: report_queue is valid for the event and callback lifetimes.
-        unsafe { report_queue.as_ref() }.state.lock().process_queue_event = Some(process_queue_event);
-
-        // Register the HidIo callback. This also configures HidIo to start sending reports.
-        // SAFETY: hid_io points to a valid protocol; callback and context are valid.
-        match unsafe {
-            (hid_io_ref.register_report_callback)(hid_io, Some(Self::report_callback), report_queue.as_ptr().cast())
-        } {
-            efi::Status::SUCCESS => (),
-            err => {
-                let _ = services.events.close_event(process_queue_event);
-                Self::close_hid_io(services, agent, controller);
-                // SAFETY: report_queue was allocated via Box above. The report callback was not registered and
-                // process_queue_event is closed, so nothing else references it.
-                drop(unsafe { Box::from_raw(report_queue.as_ptr()) });
-                return Err(err);
+        let report_queue = ManuallyDrop::new(Box::new(ReportQueue::new(services, controller)));
+        let mut device = Self { report_queue };
+        let initialize = (|| {
+            let receivers: Vec<_> = receiver_factories
+                .into_iter()
+                .filter_map(|factory| factory(controller.controller(), hid_io).ok())
+                .collect();
+            if receivers.is_empty() {
+                return Err(efi::Status::UNSUPPORTED);
             }
+            device.report_queue.receivers = receivers;
+            let notify = move || {
+                let _ = controller.with_shared_protocol(|state, hid_io| state.report_queue.process_reports(hid_io));
+            };
+            let event = services.events.on_event(ServiceTpl::Callback, notify).map_err(crate::to_status)?;
+            device.report_queue.state.lock().process_queue_event = Some(event);
+            device.report_queue.state.lock().callback_registered = true;
+            // SAFETY: the controller owns this stable queue until callbacks are revoked or it is retained.
+            let status = unsafe {
+                (hid_io.register_report_callback)(
+                    hid_io,
+                    Some(Self::report_callback),
+                    (&**device.report_queue as *const ReportQueue).cast_mut().cast(),
+                )
+            };
+            if status != efi::Status::SUCCESS {
+                return Err(status);
+            }
+            Ok(())
+        })();
+        if let Err(status) = initialize {
+            // Initialization still holds the source usage. ControllerDriver need not retain it until State::drop.
+            if let Err(error) = device.shutdown(hid_io) {
+                log::error!("UEFI HID: failed to clean up initialization: {error:x?}");
+            }
+            return Err(status);
         }
-
-        log::trace!("UefiHidIo::new: initialized with {:?} receivers on controller {:?}", receiver_count, controller);
-
-        Ok(Self { hid_io, services, controller, agent, report_queue })
+        Ok(device)
     }
 
     /// HidIo protocol report callback. Enqueues the report and signals the drain event. This runs at
@@ -264,70 +257,75 @@ impl UefiHidIo {
         report_buffer: *mut c_void,
         context: *mut c_void,
     ) {
-        // SAFETY: context is a valid *mut ReportQueue set during register_report_callback in new().
-        // The HidIo protocol callback signature requires *mut c_void, but this function only takes a
-        // shared reference; no mutable aliasing occurs because mutation goes through the TplMutex on the queue.
-        let report_queue = unsafe { (context as *const ReportQueue).as_ref() }.expect("null report_callback context");
-        let process_queue_event = {
-            let mut state = report_queue.state.lock();
-            if state.poisoned {
+        // SAFETY: registration retains this queue until the callback is revoked. Only copy its controller
+        // reference here; all report handling uses the state protected by the ControllerDriver shared borrow.
+        let controller =
+            unsafe { (context as *const ReportQueue).as_ref() }.expect("null report_callback context").controller;
+        let _ = controller.with_shared(|state| {
+            let report_queue = &**state.report_queue;
+            if report_queue.state.lock().shutting_down {
                 return;
             }
-            // SAFETY: report_buffer is valid for report_buffer_size bytes per HidIo protocol contract.
-            let report = unsafe { from_raw_parts(report_buffer as *const u8, report_buffer_size as usize) };
-            log::trace!("report_callback: received report, size: {:?}", report_buffer_size);
-            state.queue.push(report.to_vec());
-            state.process_queue_event
-        };
-        if let Some(event) = process_queue_event {
-            let _ = report_queue.services.events.signal_event(event);
+            // SAFETY: the producer supplies a buffer valid for the reported length.
+            let report = unsafe { from_raw_parts(report_buffer.cast::<u8>(), report_buffer_size as usize) };
+            report_queue.enqueue_report(report);
+        });
+    }
+}
+
+impl UefiHidIo {
+    pub(crate) fn shutdown(&self, hid_io: &HidIoProtocol) -> Result<(), efi::Status> {
+        {
+            let mut state = self.report_queue.state.lock();
+            if state.shutdown_complete {
+                return Ok(());
+            }
+            state.shutting_down = true;
         }
+        let registered = self.report_queue.state.lock().callback_registered;
+        if registered {
+            // SAFETY: ControllerDriver keeps HidIo opened until Stop or failed-Start rollback completes.
+            let status = unsafe { (hid_io.unregister_report_callback)(hid_io, Some(Self::report_callback)) };
+            if status != efi::Status::SUCCESS && status != efi::Status::NOT_STARTED {
+                return Err(status);
+            }
+            self.report_queue.state.lock().callback_registered = false;
+        }
+        let event = self.report_queue.state.lock().process_queue_event;
+        if let Some(event) = event {
+            self.report_queue.services.events.close_event(event).map_err(crate::to_status)?;
+            self.report_queue.state.lock().process_queue_event = None;
+        }
+        let mut result = Ok(());
+        for receiver in &self.report_queue.receivers {
+            if let Err(status) = receiver.shutdown(self.report_queue.controller.controller()) {
+                result = result.and(Err(status));
+            }
+        }
+        result?;
+        self.report_queue.state.lock().shutdown_complete = true;
+        Ok(())
     }
 }
 
 impl Drop for UefiHidIo {
     fn drop(&mut self) {
-        // SAFETY: hid_io points to a protocol opened BY_DRIVER in new; valid until this drop.
-        let hid_io_protocol = unsafe { &*self.hid_io };
-        // SAFETY: hid_io points to a valid protocol opened BY_DRIVER.
-        let unregister_status =
-            unsafe { (hid_io_protocol.unregister_report_callback)(self.hid_io, Some(Self::report_callback)) };
-
-        // SAFETY: report_queue is valid until freed below; only shared references are formed.
-        let report_queue = unsafe { self.report_queue.as_ref() };
-
-        if unregister_status != efi::Status::SUCCESS {
-            // Callback may still fire — poison the queue so report_callback becomes a no-op, and leak the queue so
-            // the memory it dereferences remains valid. The receivers are owned by the event closure (not the
-            // queue), so they are still released when the event is closed below.
-            report_queue.state.lock().poisoned = true;
-            log::error!(
-                "Failed to unregister report callback: {unregister_status:x?}. \
-                 Leaking ReportQueue to prevent use-after-free."
-            );
+        if self.report_queue.state.lock().shutdown_complete {
+            // SAFETY: shutdown revoked all callbacks and closed the queue event.
+            unsafe { ManuallyDrop::drop(&mut self.report_queue) };
+            return;
         }
-
-        let process_queue_event = report_queue.state.lock().process_queue_event.take();
-        if let Some(event) = process_queue_event {
-            let _ = self.services.events.close_event(event);
-        }
-        Self::close_hid_io(self.services, self.agent, self.controller);
-
-        if unregister_status == efi::Status::SUCCESS {
-            // SAFETY: the callback is unregistered and the event is closed, so nothing else references the queue;
-            // it was allocated via Box in new.
-            drop(unsafe { Box::from_raw(self.report_queue.as_ptr()) });
-        }
+        // ControllerDriver teardown can close the source before dropping unpublished state. Only Start error handling
+        // and Stop may use a managed source; preserve callback targets if either cannot finish cleanup.
+        self.report_queue.state.lock().shutting_down = true;
+        log::error!("UEFI HID: retaining resources of unpublished controller state");
     }
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     use alloc::{boxed::Box, vec};
-    use core::{
-        ffi::c_void,
-        sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
-    };
+    use core::ffi::c_void;
 
     use r_efi::efi;
 
@@ -340,352 +338,772 @@ mod test {
 
     use super::*;
 
-    fn mock_hid_io_protocol() -> &'static mut HidIoProtocol {
-        crate::test_stubs::hid_io_stub()
-    }
-
-    fn protocol_ptr(protocol: &'static mut HidIoProtocol) -> ProtocolPtr {
-        ProtocolPtr::from_raw((protocol as *mut HidIoProtocol).cast()).unwrap()
-    }
-
-    /// A factory that always succeeds, returning a no-op receiver.
-    fn ok_factory() -> ReceiverFactory {
-        Box::new(|_, _| Ok(Box::new(MockHidReportReceiver::new()) as Box<dyn HidReportReceiver>))
-    }
-
-    /// A factory that always fails.
-    fn err_factory() -> ReceiverFactory {
-        Box::new(|_, _| Err(efi::Status::UNSUPPORTED))
-    }
-
-    /// Builds a UefiHidIo directly around the given protocol, bypassing `new`.
-    fn make_hid_device(services: HidServices, hid_io: *const HidIoProtocol) -> UefiHidIo {
-        let report_queue = Box::new(ReportQueue::new(services));
-        report_queue.state.lock().process_queue_event = Some(crate::test_stubs::test_event(0xE0E));
-        UefiHidIo {
-            hid_io,
-            services,
-            controller: test_handle(0x2),
-            agent: test_handle(0x1),
-            report_queue: NonNull::from(Box::leak(report_queue)),
-        }
-    }
-
-    /// Returns a mutable pointer to the mock protocol for setting up test stubs.
-    ///
-    /// # Safety
-    ///
-    /// Only safe in tests where the protocol was leaked from `mock_hid_io_protocol()`.
-    /// The caller must ensure no aliasing references exist.
-    unsafe fn mock_protocol(hid_io: *const HidIoProtocol) -> &'static mut HidIoProtocol {
-        // SAFETY: hid_io was leaked from mock_hid_io_protocol and is valid for the test lifetime.
-        unsafe { &mut *(hid_io as *mut HidIoProtocol) }
+    fn mock_receiver() -> MockHidReportReceiver {
+        let mut receiver = MockHidReportReceiver::new();
+        receiver.expect_shutdown().return_const(Ok(()));
+        receiver
     }
 
     #[test]
-    fn supports_opens_by_driver_and_closes() {
-        static CLOSES: AtomicUsize = AtomicUsize::new(0);
-        let services = mock_services(|protocols, _, _| {
-            protocols.expect_open_interface().returning(|controller, guid, agent, attributes| {
-                assert_eq!(guid, HID_IO_PROTOCOL_GUID);
-                assert_eq!(agent, test_handle(0x1));
-                assert_eq!(attributes, OpenAttributes::ByDriver { controller: Some(controller) });
-                if controller == test_handle(0x3) {
-                    Ok(protocol_ptr(mock_hid_io_protocol()))
-                } else {
-                    Err(ProtocolError::NotFound)
-                }
-            });
-            protocols.expect_close_interface().returning(|controller, guid, agent, by_controller| {
-                assert_eq!(controller, test_handle(0x3));
-                assert_eq!(guid, HID_IO_PROTOCOL_GUID);
-                assert_eq!(agent, test_handle(0x1));
-                assert_eq!(by_controller, Some(test_handle(0x3)));
-                CLOSES.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            });
+    fn supported_probes_hid_io_through_the_sdk() {
+        let source = Source::new(false);
+        let harness = managed_with(&source, false, false, |protocols, _, _| {
+            protocols.expect_open_interface().times(1).returning(|_, _, _, _| Err(ProtocolError::NotFound));
         });
-        assert_eq!(UefiHidIo::supports(services, test_handle(0x1), test_handle(0x2)), Err(ProtocolError::NotFound));
-        assert_eq!(CLOSES.load(Ordering::SeqCst), 0);
-        assert_eq!(UefiHidIo::supports(services, test_handle(0x1), test_handle(0x3)), Ok(()));
-        assert_eq!(CLOSES.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.supported(), efi::Status::NOT_FOUND);
+        assert_eq!(harness.closes.get(), 0);
+        assert_eq!(harness.supported(), efi::Status::SUCCESS);
+        assert_eq!(harness.closes.get(), 1);
     }
 
     #[test]
-    fn supports_rejects_already_managed_controller() {
-        let services = mock_services(|protocols, _, _| {
+    fn supported_rejects_already_managed_controller() {
+        let source = Source::new(false);
+        let harness = managed_with(&source, false, false, |protocols, _, _| {
             protocols.expect_open_interface().returning(|_, _, _, _| Err(ProtocolError::AlreadyStarted));
             protocols.expect_close_interface().never();
         });
-        assert_eq!(
-            UefiHidIo::supports(services, test_handle(0x1), test_handle(0x2)),
-            Err(ProtocolError::AlreadyStarted)
-        );
+        assert_eq!(harness.supported(), efi::Status::ALREADY_STARTED);
     }
 
     #[test]
-    fn new_returns_error_when_open_protocol_fails() {
-        let services = mock_services(|protocols, _, _| {
+    fn start_propagates_source_open_failure() {
+        let source = Source::new(false);
+        let harness = managed_with(&source, false, false, |protocols, _, _| {
             protocols.expect_open_interface().returning(|_, _, _, _| Err(ProtocolError::NotFound));
+            protocols.expect_close_interface().never();
         });
-        let result = UefiHidIo::new(services, test_handle(0x1), test_handle(0x2), vec![ok_factory()]);
-        assert_eq!(result.err(), Some(efi::Status::NOT_FOUND));
+        assert_eq!(harness.start(), efi::Status::NOT_FOUND);
+        assert!(harness.driver.controllers().is_empty());
     }
 
     #[test]
-    fn new_opens_by_driver_with_agent() {
-        static CLOSES: AtomicUsize = AtomicUsize::new(0);
-        let services = mock_services(|protocols, _, _| {
-            protocols.expect_open_interface().returning(|controller, guid, agent, attributes| {
-                assert_eq!(guid, HID_IO_PROTOCOL_GUID);
-                assert_eq!(agent, test_handle(0x1));
-                assert_eq!(attributes, OpenAttributes::ByDriver { controller: Some(controller) });
-                Ok(protocol_ptr(mock_hid_io_protocol()))
-            });
-            protocols.expect_close_interface().returning(|controller, guid, agent, by_controller| {
-                assert_eq!(guid, HID_IO_PROTOCOL_GUID);
-                assert_eq!(agent, test_handle(0x1));
-                assert_eq!(by_controller, Some(controller));
-                CLOSES.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            });
-        });
-
-        let device = UefiHidIo::new(services, test_handle(0x1), test_handle(0x2), vec![ok_factory()]).unwrap();
-        assert_eq!(CLOSES.load(Ordering::SeqCst), 0);
-        drop(device);
-        assert_eq!(CLOSES.load(Ordering::SeqCst), 1);
+    fn sdk_keeps_hid_io_usage_open_until_stop() {
+        let source = Source::new(false);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        assert_eq!(harness.closes.get(), 0);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                assert_eq!(state.report_queue.controller.controller(), test_handle(2));
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+        assert_eq!(harness.closes.get(), 1);
     }
 
     #[test]
-    fn new_returns_unsupported_when_no_receivers_initialize() {
-        static CLOSES: AtomicUsize = AtomicUsize::new(0);
-        let services = mock_services(|protocols, _, _| {
-            protocols.expect_open_interface().returning(|_, _, _, _| Ok(protocol_ptr(mock_hid_io_protocol())));
-            protocols.expect_close_interface().returning(|_, _, _, _| {
-                CLOSES.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            });
-        });
-
-        let result = UefiHidIo::new(services, test_handle(0x1), test_handle(0x2), vec![err_factory()]);
-        assert_eq!(result.err(), Some(efi::Status::UNSUPPORTED));
-        let result = UefiHidIo::new(services, test_handle(0x1), test_handle(0x2), vec![]);
-        assert_eq!(result.err(), Some(efi::Status::UNSUPPORTED));
-        assert_eq!(CLOSES.load(Ordering::SeqCst), 2);
+    fn start_rejects_descriptors_without_supported_receivers() {
+        let source = Source::new(false);
+        source.unsupported_descriptor.set(true);
+        let harness = managed(&source, false, false);
+        for attempt in 1..=2 {
+            assert_eq!(harness.start(), efi::Status::UNSUPPORTED);
+            assert!(harness.driver.controllers().is_empty());
+            assert_eq!(harness.closes.get(), attempt);
+        }
     }
 
     #[test]
-    fn new_closes_protocol_when_event_creation_fails() {
-        static CLOSES: AtomicUsize = AtomicUsize::new(0);
-        let services = mock_services(|protocols, events, _| {
-            protocols.expect_open_interface().returning(|_, _, _, _| Ok(protocol_ptr(mock_hid_io_protocol())));
-            protocols.expect_close_interface().returning(|_, _, _, _| {
-                CLOSES.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            });
+    fn failed_drain_event_creation_releases_receiver_events_and_source_usage() {
+        let source = Source::new(false);
+        let harness = managed_with(&source, false, false, |_, events, _| {
             events.expect_create_event().returning(|_, _| Err(EventError::Internal));
         });
-
-        let result = UefiHidIo::new(services, test_handle(0x1), test_handle(0x2), vec![ok_factory()]);
-        assert_eq!(result.err(), Some(efi::Status::UNSUPPORTED));
-        assert_eq!(CLOSES.load(Ordering::SeqCst), 1);
+        assert_eq!(harness.start(), efi::Status::UNSUPPORTED);
+        assert!(harness.driver.controllers().is_empty());
+        assert!(harness.wait.borrow().is_none());
+        assert_eq!(harness.closes.get(), 1);
+        assert_eq!(source.unregisters.get(), 0);
     }
 
     #[test]
-    fn hid_io_set_output_report_calls_protocol() {
-        let services = mock_services(|protocols, _, _| {
-            protocols.expect_close_interface().returning(|_, _, _, _| Ok(()));
-        });
-        let device = make_hid_device(services, mock_hid_io_protocol());
-
-        extern "efiapi" fn mock_set_report(
-            _this: *const HidIoProtocol,
-            report_id: u8,
+    fn hid_io_set_output_report_uses_sdk_borrowed_protocol() {
+        extern "efiapi" fn set_report(
+            _: *const HidIoProtocol,
+            id: u8,
             report_type: HidReportType,
-            report_buffer_size: usize,
-            report_buffer: *mut c_void,
+            size: usize,
+            buffer: *mut c_void,
         ) -> efi::Status {
-            assert_eq!(report_id, 5);
+            assert_eq!(id, 5);
             assert_eq!(report_type, HidReportType::OutputReport);
-            assert_eq!(report_buffer_size, 4);
-            // SAFETY: report_buffer is valid for report_buffer_size bytes, as guaranteed by the HID I/O protocol contract.
-            let report = unsafe { core::slice::from_raw_parts(report_buffer as *const u8, report_buffer_size) };
-            assert_eq!(report, [0x00, 0x01, 0x02, 0x03]);
+            assert_eq!(size, 4);
+            // SAFETY: HidIo::set_output_report provides a buffer valid for the supplied length.
+            assert_eq!(unsafe { core::slice::from_raw_parts(buffer.cast::<u8>(), size) }, [0, 1, 2, 3]);
             efi::Status::SUCCESS
         }
-        // SAFETY: device.hid_io was leaked from mock_hid_io_protocol; no aliasing references exist.
-        unsafe { mock_protocol(device.hid_io) }.set_report = mock_set_report;
-
-        // SAFETY: device.hid_io is a valid pointer leaked from mock_hid_io_protocol.
-        assert_eq!(unsafe { &*device.hid_io }.set_output_report(Some(5), &[0x00, 0x01, 0x02, 0x03]), Ok(()));
+        let mut source = Source::new(false);
+        source.protocol.set_report = set_report;
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        assert_eq!(
+            harness
+                .driver
+                .with_shared_controller(test_handle(2), |_, protocol| {
+                    protocol.set_output_report(Some(5), &[0, 1, 2, 3])
+                })
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
     }
 
     #[test]
-    fn report_callback_enqueues_and_event_delivers_to_all() {
-        type EventCallback = Box<dyn FnMut(Event)>;
-        static CALLBACK_CONTEXT: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
-        static SIGNALS: AtomicUsize = AtomicUsize::new(0);
-        std::thread_local! {
-            static NOTIFY: core::cell::RefCell<Option<EventCallback>> = const { core::cell::RefCell::new(None) };
-        }
-
-        extern "efiapi" fn register_cb(
-            _this: *const HidIoProtocol,
-            _callback: Option<HidIoReportCallback>,
-            context: *mut c_void,
-        ) -> efi::Status {
-            CALLBACK_CONTEXT.store(context, Ordering::SeqCst);
-            efi::Status::SUCCESS
-        }
-
-        let services = mock_services(|protocols, events, _| {
-            protocols.expect_open_interface().returning(|_, _, _, _| {
-                let protocol = mock_hid_io_protocol();
-                protocol.register_report_callback = register_cb;
-                Ok(protocol_ptr(protocol))
-            });
-            protocols.expect_close_interface().returning(|_, _, _, _| Ok(()));
-            events.expect_create_event().returning(|tpl, callback| {
-                assert_eq!(tpl, ServiceTpl::Callback);
-                NOTIFY.with(|notify| *notify.borrow_mut() = Some(callback));
-                Ok(crate::test_stubs::test_event(0xE0E))
-            });
-            events.expect_signal_event().returning(|_| {
-                SIGNALS.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            });
-        });
-
-        let factories: Vec<ReceiverFactory> = vec![
-            Box::new(|_, _| {
-                let mut r = MockHidReportReceiver::new();
-                r.expect_receive_report().withf(|report, _| report == [0x10u8, 0x20, 0x30]).times(1).return_const(());
-                Ok(Box::new(r) as Box<dyn HidReportReceiver>)
-            }),
-            Box::new(|_, _| {
-                let mut r = MockHidReportReceiver::new();
-                r.expect_receive_report().withf(|report, _| report == [0x10u8, 0x20, 0x30]).times(1).return_const(());
-                Ok(Box::new(r) as Box<dyn HidReportReceiver>)
-            }),
-        ];
-        let device = UefiHidIo::new(services, test_handle(0x1), test_handle(0x2), factories).unwrap();
-
-        // Simulate the HidIo producer calling report_callback.
-        let report_data = [0x10u8, 0x20, 0x30];
-        // SAFETY: test-only call with valid report data and the registered context.
-        unsafe {
-            UefiHidIo::report_callback(
-                report_data.len() as u16,
-                report_data.as_ptr() as *mut c_void,
-                CALLBACK_CONTEXT.load(Ordering::SeqCst),
-            );
-        }
-        assert_eq!(SIGNALS.load(Ordering::SeqCst), 1);
-
-        // Fire the process-queue event (normally dispatched by the UEFI event system).
-        NOTIFY.with(|notify| (notify.borrow_mut().as_mut().unwrap())(crate::test_stubs::test_event(0xE0E)));
-
-        drop(device);
-        // The receivers are owned by the event closure; dropping it verifies the MockHidReportReceiver expectations.
-        drop(NOTIFY.with(|notify| notify.borrow_mut().take()));
+    fn receiver_shutdown_receives_the_controller_handle() {
+        let source = Source::new(false);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        let mut receiver = MockHidReportReceiver::new();
+        receiver.expect_shutdown().times(1).withf(|controller| *controller == test_handle(2)).return_const(Ok(()));
+        harness.replace_receivers(vec![Box::new(receiver)]);
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
     }
 
     #[test]
-    fn report_callback_is_noop_when_poisoned() {
-        let services = mock_services(|protocols, events, _| {
-            protocols.expect_close_interface().returning(|_, _, _, _| Ok(()));
+    fn receiver_lookup_preserves_factory_injection_and_suppresses_shutting_down_receivers() {
+        let source = Source::new(false);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        let factory: ReceiverFactory = Box::new(|_, _| Ok(Box::new(mock_receiver())));
+        let receiver = harness
+            .driver
+            .with_shared_controller(test_handle(2), |_, protocol| factory(test_handle(2), protocol))
+            .unwrap()
+            .unwrap();
+        harness.replace_receivers(vec![receiver]);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                assert!(state.receiver::<MockHidReportReceiver>().is_some());
+                assert!(state.receiver::<crate::keyboard::KeyboardHidHandler>().is_none());
+                assert!(state.receiver::<crate::pointer::PointerHidHandler>().is_none());
+            })
+            .unwrap();
+        harness.begin_shutdown();
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                assert!(state.receiver::<MockHidReportReceiver>().is_none());
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+    }
+
+    #[test]
+    fn reentrant_reports_are_delivered_after_the_current_dispatch() {
+        struct Receiver {
+            source: alloc::rc::Rc<Source>,
+            controller: ControllerStateRef<crate::hid::HidDriver>,
+            reports: alloc::rc::Rc<core::cell::RefCell<Vec<u8>>>,
+            dispatching: core::cell::Cell<bool>,
+        }
+
+        impl HidReportReceiver for Receiver {
+            fn receive_report(&self, report: &[u8], _: &dyn HidIo) {
+                assert!(!self.dispatching.replace(true));
+                self.reports.borrow_mut().push(report[0]);
+                if report == [1] {
+                    self.source.send(2);
+                    self.controller
+                        .with_shared_protocol(|state, protocol| state.report_queue.process_reports(protocol))
+                        .unwrap();
+                }
+                self.dispatching.set(false);
+            }
+        }
+
+        let source = alloc::rc::Rc::new(Source::new(false));
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        harness.dispatch.set(false);
+        let reports = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+        harness.replace_receivers(vec![Box::new(Receiver {
+            source: source.clone(),
+            controller: harness.driver.state_ref(test_handle(2)),
+            reports: reports.clone(),
+            dispatching: core::cell::Cell::new(false),
+        })]);
+        source.send(1);
+        harness.drain();
+        assert_eq!(*reports.borrow(), [1, 2]);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                let queue = state.report_queue.state.lock();
+                assert!(queue.queue.is_empty());
+                assert!(!queue.dispatching);
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+    }
+
+    #[test]
+    fn report_callback_buffers_and_dispatches_to_all_receivers() {
+        let source = Source::new(false);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        harness.dispatch.set(false);
+        let receivers: Vec<Box<dyn HidReportReceiver>> = (0..2)
+            .map(|_| {
+                let mut receiver = mock_receiver();
+                receiver
+                    .expect_receive_report()
+                    .times(1)
+                    .withf(|report, _| report == [0x10, 0x20, 0x30])
+                    .return_const(());
+                Box::new(receiver) as Box<dyn HidReportReceiver>
+            })
+            .collect();
+        harness.replace_receivers(receivers);
+        source.send_report(&mut [0x10, 0x20, 0x30]);
+        assert_eq!(harness.signals.get(), 1);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                assert_eq!(state.report_queue.state.lock().queue, vec![vec![0x10, 0x20, 0x30]]);
+            })
+            .unwrap();
+        harness.drain();
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                assert!(state.report_queue.state.lock().queue.is_empty());
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+    }
+
+    #[test]
+    fn report_callback_is_noop_when_shutting_down() {
+        let source = Source::new(false);
+        let harness = managed_with(&source, false, false, |_, events, _| {
             events.expect_signal_event().never();
         });
-        let device = make_hid_device(services, mock_hid_io_protocol());
-        // SAFETY: report_queue is valid for the device's lifetime.
-        let report_queue = unsafe { device.report_queue.as_ref() };
-        report_queue.state.lock().poisoned = true;
-        let report_data = [0x1u8];
-        // SAFETY: test-only call with valid report data and context.
-        unsafe {
-            UefiHidIo::report_callback(1, report_data.as_ptr() as *mut c_void, device.report_queue.as_ptr().cast())
-        };
-        assert!(report_queue.state.lock().queue.is_empty());
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                state.report_queue.state.lock().shutting_down = true;
+            })
+            .unwrap();
+        source.send(1);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                assert!(state.report_queue.state.lock().queue.is_empty());
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
     }
 
     #[test]
     fn report_event_can_reenter_shared_queue() {
+        let source = Source::new(false);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        harness.dispatch.set(false);
+        let controller = harness.driver.state_ref(test_handle(2));
+        *harness.on_signal.borrow_mut() = Some(Box::new(move || {
+            controller
+                .with_shared(|state| {
+                    assert_eq!(state.report_queue.take_reports(), vec![vec![1, 2]]);
+                })
+                .unwrap();
+        }));
+        source.send_report(&mut [1, 2]);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                assert!(state.report_queue.state.lock().queue.is_empty());
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+    }
+
+    #[test]
+    fn stop_closes_events_and_releases_sdk_protocol_usage() {
+        let source = Source::new(false);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+        assert!(harness.drain_event.borrow().is_none());
+        assert!(harness.wait.borrow().is_none());
+        assert!(harness.driver.controllers().is_empty());
+        assert_eq!(harness.closes.get(), 1);
+        assert_eq!(source.unregisters.get(), 1);
+    }
+
+    #[test]
+    fn callback_registration_failure_rolls_back_events_and_source_usage() {
+        let source = Source::new(false);
+        source.fail_register.set(true);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::DEVICE_ERROR);
+        assert!(harness.drain_event.borrow().is_none());
+        assert!(harness.wait.borrow().is_none());
+        assert!(harness.driver.controllers().is_empty());
+        assert_eq!(harness.closes.get(), 1);
+        assert_eq!(source.unregisters.get(), 1);
+    }
+
+    type Binding = efi::protocols::driver_binding::Protocol;
+    type Notify = Box<dyn FnMut(Event)>;
+    type SignalHook = alloc::rc::Rc<core::cell::RefCell<Option<Box<dyn FnMut()>>>>;
+    const POINTER_DESCRIPTOR: [u8; 20] =
+        [0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x30, 0x15, 0, 0x26, 0xff, 0, 0x75, 8, 0x95, 1, 0x81, 2, 0xc0];
+
+    #[repr(C)]
+    pub(crate) struct Source {
+        protocol: HidIoProtocol,
+        callback: core::cell::Cell<Option<HidIoReportCallback>>,
+        context: core::cell::Cell<*mut c_void>,
+        fail_unregister: core::cell::Cell<bool>,
+        fail_register: core::cell::Cell<bool>,
+        unsupported_descriptor: core::cell::Cell<bool>,
+        unregisters: core::cell::Cell<usize>,
+        initial_report: bool,
+        pub(crate) output_reports: core::cell::RefCell<Vec<Vec<u8>>>,
+        pub(crate) on_output_report: core::cell::RefCell<Option<Box<dyn FnMut()>>>,
+    }
+
+    impl Source {
+        pub(crate) fn new(initial_report: bool) -> Self {
+            unsafe extern "efiapi" fn descriptor(
+                this: *const HidIoProtocol,
+                size: *mut usize,
+                buffer: *mut c_void,
+            ) -> efi::Status {
+                // SAFETY: this is the protocol field of the live mock source.
+                if unsafe { &*this.cast::<Source>() }.unsupported_descriptor.get() {
+                    return efi::Status::UNSUPPORTED;
+                }
+                // SAFETY: the receiver supplies a size pointer and, when large enough, a writable buffer.
+                unsafe {
+                    let available = *size;
+                    *size = POINTER_DESCRIPTOR.len();
+                    if available < POINTER_DESCRIPTOR.len() {
+                        return efi::Status::BUFFER_TOO_SMALL;
+                    }
+                    core::ptr::copy_nonoverlapping(
+                        POINTER_DESCRIPTOR.as_ptr(),
+                        buffer.cast(),
+                        POINTER_DESCRIPTOR.len(),
+                    );
+                }
+                efi::Status::SUCCESS
+            }
+            unsafe extern "efiapi" fn register(
+                this: *const HidIoProtocol,
+                callback: Option<HidIoReportCallback>,
+                context: *mut c_void,
+            ) -> efi::Status {
+                // SAFETY: this points to the first field of the live Source installed below.
+                let source = unsafe { &*this.cast::<Source>() };
+                source.callback.set(callback);
+                source.context.set(context);
+                if source.fail_register.get() {
+                    return efi::Status::DEVICE_ERROR;
+                }
+                if source.initial_report {
+                    source.send(42);
+                }
+                efi::Status::SUCCESS
+            }
+            unsafe extern "efiapi" fn unregister(
+                this: *const HidIoProtocol,
+                _: Option<HidIoReportCallback>,
+            ) -> efi::Status {
+                // SAFETY: this points to the first field of the live Source installed below.
+                let source = unsafe { &*this.cast::<Source>() };
+                source.unregisters.set(source.unregisters.get() + 1);
+                source.send(42);
+                if source.fail_unregister.replace(false) {
+                    return efi::Status::DEVICE_ERROR;
+                }
+                source.callback.set(None);
+                source.context.set(core::ptr::null_mut());
+                efi::Status::SUCCESS
+            }
+            unsafe extern "efiapi" fn set_report(
+                this: *const HidIoProtocol,
+                _: u8,
+                report_type: HidReportType,
+                size: usize,
+                buffer: *mut c_void,
+            ) -> efi::Status {
+                assert_eq!(report_type, HidReportType::OutputReport);
+                // SAFETY: this is the live source, and the caller supplies a buffer of the reported size.
+                let source = unsafe { &*this.cast::<Source>() };
+                // SAFETY: the output report buffer is valid for size bytes during this call.
+                let report = unsafe { from_raw_parts(buffer.cast::<u8>(), size) };
+                source.output_reports.borrow_mut().push(report.to_vec());
+                if let Some(callback) = source.on_output_report.borrow_mut().as_mut() {
+                    callback();
+                }
+                efi::Status::SUCCESS
+            }
+            let stub = crate::test_stubs::hid_io_stub();
+            Self {
+                protocol: HidIoProtocol {
+                    get_report_descriptor: descriptor,
+                    get_report: stub.get_report,
+                    set_report,
+                    register_report_callback: register,
+                    unregister_report_callback: unregister,
+                },
+                callback: core::cell::Cell::new(None),
+                context: core::cell::Cell::new(core::ptr::null_mut()),
+                fail_unregister: core::cell::Cell::new(false),
+                fail_register: core::cell::Cell::new(false),
+                unsupported_descriptor: core::cell::Cell::new(false),
+                unregisters: core::cell::Cell::new(0),
+                initial_report,
+                output_reports: core::cell::RefCell::new(Vec::new()),
+                on_output_report: core::cell::RefCell::new(None),
+            }
+        }
+
+        fn send(&self, value: u8) {
+            let mut report = [value];
+            self.send_report(&mut report);
+        }
+
+        fn send_report(&self, report: &mut [u8]) {
+            // SAFETY: the live driver registered this callback and retains its queue until unregister succeeds.
+            unsafe {
+                self.callback.get().unwrap()(report.len() as u16, report.as_mut_ptr().cast(), self.context.get())
+            };
+        }
+    }
+
+    pub(crate) struct ManagedHarness {
+        pub(crate) driver:
+            patina::component::service::uefi_services::controller_driver::ControllerDriverRef<crate::hid::HidDriver>,
+        pub(crate) binding: alloc::rc::Rc<core::cell::Cell<*mut Binding>>,
+        pointer: alloc::rc::Rc<core::cell::Cell<*mut efi::protocols::absolute_pointer::Protocol>>,
+        drain_event: alloc::rc::Rc<core::cell::RefCell<Option<Notify>>>,
+        wait: alloc::rc::Rc<core::cell::RefCell<Option<Notify>>>,
+        closes: alloc::rc::Rc<core::cell::Cell<usize>>,
+        reenter: alloc::rc::Rc<core::cell::Cell<bool>>,
+        dispatch: alloc::rc::Rc<core::cell::Cell<bool>>,
+        signals: alloc::rc::Rc<core::cell::Cell<usize>>,
+        on_signal: SignalHook,
+    }
+
+    impl ManagedHarness {
+        fn supported(&self) -> efi::Status {
+            let binding = self.binding.get();
+            // SAFETY: the ControllerDriver-installed binding remains valid throughout the test.
+            unsafe { ((*binding).supported)(binding, test_handle(2).as_raw(), core::ptr::null_mut()) }
+        }
+        pub(crate) fn start(&self) -> efi::Status {
+            let binding = self.binding.get();
+            // SAFETY: the ControllerDriver-installed binding remains valid throughout the test.
+            unsafe { ((*binding).start)(binding, test_handle(2).as_raw(), core::ptr::null_mut()) }
+        }
+        pub(crate) fn stop(&self) -> efi::Status {
+            let binding = self.binding.get();
+            // SAFETY: the ControllerDriver-installed binding remains valid throughout the test.
+            unsafe { ((*binding).stop)(binding, test_handle(2).as_raw(), 0, core::ptr::null_mut()) }
+        }
+        fn drain(&self) {
+            self.drain_event.borrow_mut().as_mut().unwrap()(crate::test_stubs::test_event(0x42));
+        }
+
+        pub(crate) fn replace_receivers(&self, receivers: Vec<Box<dyn HidReportReceiver>>) {
+            let previous = self
+                .driver
+                .with_state(test_handle(2), |state| core::mem::replace(&mut state.report_queue.receivers, receivers))
+                .unwrap();
+            for receiver in previous {
+                receiver.shutdown(test_handle(2)).unwrap();
+            }
+        }
+
+        pub(crate) fn begin_shutdown(&self) {
+            self.driver
+                .with_shared_state(test_handle(2), |state| state.report_queue.state.lock().shutting_down = true)
+                .unwrap();
+        }
+    }
+
+    pub(crate) fn managed(source: &Source, fail_event_close: bool, fail_pointer_install: bool) -> ManagedHarness {
+        managed_with(source, fail_event_close, fail_pointer_install, |_, _, _| {})
+    }
+
+    fn managed_with(
+        source: &Source,
+        fail_event_close: bool,
+        fail_pointer_install: bool,
+        configure: impl FnOnce(
+            &mut patina::component::service::uefi_services::protocol::MockProtocolServices,
+            &mut patina::component::service::uefi_services::event::MockEventServices,
+            &mut patina::component::service::uefi_services::timer_event::MockTimerEventServices,
+        ),
+    ) -> ManagedHarness {
         use alloc::rc::Rc;
-        use core::cell::Cell;
-
-        let context = Rc::new(Cell::new(core::ptr::null::<ReportQueue>()));
-        let observed = context.clone();
-        let services = mock_services(move |protocols, events, _| {
-            protocols.expect_close_interface().returning(|_, _, _, _| Ok(()));
-            events.expect_signal_event().times(1).returning_st(move |_| {
-                // SAFETY: context is set to the live device queue before report delivery.
-                let queue = unsafe { &*observed.get() };
-                assert_eq!(queue.take_reports(), vec![vec![0x01, 0x02]]);
+        use core::cell::{Cell, RefCell};
+        let binding = Rc::new(Cell::new(core::ptr::null_mut::<Binding>()));
+        let pointer = Rc::new(Cell::new(core::ptr::null_mut::<efi::protocols::absolute_pointer::Protocol>()));
+        let drain_event: Rc<RefCell<Option<Notify>>> = Rc::new(RefCell::new(None));
+        let wait: Rc<RefCell<Option<Notify>>> = Rc::new(RefCell::new(None));
+        let closes = Rc::new(Cell::new(0));
+        let reenter = Rc::new(Cell::new(false));
+        let dispatch = Rc::new(Cell::new(true));
+        let signals = Rc::new(Cell::new(0));
+        let on_signal: SignalHook = Rc::new(RefCell::new(None));
+        let captured_binding = binding.clone();
+        let captured_pointer = pointer.clone();
+        let captured_drain = drain_event.clone();
+        let captured_wait = wait.clone();
+        let close_drain = drain_event.clone();
+        let close_wait = wait.clone();
+        let observed_closes = closes.clone();
+        let signal_binding = binding.clone();
+        let signal_drain = drain_event.clone();
+        let signal_reentry = reenter.clone();
+        let signal_dispatch = dispatch.clone();
+        let signal_count = signals.clone();
+        let signal_hook = on_signal.clone();
+        let source = &source.protocol as *const HidIoProtocol;
+        let services = mock_services(|protocols, events, timers| {
+            protocols.expect_register_agent().returning(|| Ok(test_handle(1)));
+            protocols.expect_image_handle().returning(|| test_handle(3));
+            protocols.expect_install_interface().returning_st(move |handle, guid, interface| {
+                if guid == efi::protocols::driver_binding::PROTOCOL_GUID {
+                    captured_binding.set(interface.as_raw().cast());
+                } else {
+                    assert_eq!(guid, efi::protocols::absolute_pointer::PROTOCOL_GUID);
+                    if fail_pointer_install {
+                        return Err(ProtocolError::OutOfResources);
+                    }
+                    captured_pointer.set(interface.as_raw().cast());
+                }
+                Ok(handle.unwrap())
+            });
+            configure(protocols, events, timers);
+            protocols.expect_interface_on_handle().returning_st(move |_, guid| {
+                assert_eq!(guid, HID_IO_PROTOCOL_GUID);
+                Ok(ProtocolPtr::from_raw(source.cast_mut().cast()).unwrap())
+            });
+            protocols.expect_open_interface().returning_st(move |handle, guid, agent, attributes| {
+                assert_eq!(handle, test_handle(2));
+                assert_eq!(guid, HID_IO_PROTOCOL_GUID);
+                assert_eq!(agent, test_handle(1));
+                assert_eq!(
+                    attributes,
+                    patina::component::service::uefi_services::protocol::OpenAttributes::ByDriver { controller: None }
+                );
+                Ok(ProtocolPtr::from_raw(source.cast_mut().cast()).unwrap())
+            });
+            protocols.expect_close_interface().returning_st(move |handle, guid, agent, _| {
+                assert_eq!(handle, test_handle(2));
+                assert_eq!(guid, HID_IO_PROTOCOL_GUID);
+                assert_eq!(agent, test_handle(1));
+                observed_closes.set(observed_closes.get() + 1);
+                Ok(())
+            });
+            let mut uninstalled = false;
+            protocols.expect_uninstall_interface().returning_st(move |_, _, _| {
+                if uninstalled {
+                    Err(ProtocolError::NotFound)
+                } else {
+                    uninstalled = true;
+                    Ok(())
+                }
+            });
+            events.expect_create_wait_event().returning_st(move |_, notify| {
+                *captured_wait.borrow_mut() = Some(notify);
+                Ok(crate::test_stubs::test_event(0x43))
+            });
+            events.expect_create_event().returning_st(move |_, notify| {
+                *captured_drain.borrow_mut() = Some(notify);
+                Ok(crate::test_stubs::test_event(0x42))
+            });
+            timers.expect_create_timer_event().times(0);
+            timers.expect_set_timer().times(0);
+            events.expect_signal_event().returning_st(move |event| {
+                signal_count.set(signal_count.get() + 1);
+                if let Some(hook) = signal_hook.borrow_mut().as_mut() {
+                    hook();
+                }
+                if signal_reentry.get() {
+                    let binding = signal_binding.get();
+                    assert_eq!(
+                        // SAFETY: this is the ControllerDriver-installed binding for the currently executing
+                        // callback.
+                        unsafe { ((*binding).stop)(binding, test_handle(2).as_raw(), 0, core::ptr::null_mut()) },
+                        efi::Status::ACCESS_DENIED
+                    );
+                }
+                if event == crate::test_stubs::test_event(0x42) && signal_dispatch.get() {
+                    signal_drain.borrow_mut().as_mut().unwrap()(event);
+                }
+                Ok(())
+            });
+            let mut failed = false;
+            events.expect_close_event().returning_st(move |event| {
+                if fail_event_close && !failed {
+                    failed = true;
+                    return Err(EventError::InvalidParameter);
+                }
+                if event == crate::test_stubs::test_event(0x42) {
+                    close_drain.borrow_mut().take();
+                } else if event == crate::test_stubs::test_event(0x43) {
+                    close_wait.borrow_mut().take();
+                }
                 Ok(())
             });
         });
-        let device = make_hid_device(services, mock_hid_io_protocol());
-        context.set(device.report_queue.as_ptr());
-        let mut report = [0x01u8, 0x02];
-        // SAFETY: report and queue are live throughout this synchronous callback.
-        unsafe {
-            UefiHidIo::report_callback(2, report.as_mut_ptr().cast(), device.report_queue.as_ptr().cast());
-        }
-        // SAFETY: report_queue remains live until device is dropped.
-        assert!(unsafe { device.report_queue.as_ref() }.state.lock().queue.is_empty());
+        let driver = patina::component::service::uefi_services::controller_driver::install_controller_driver(
+            services.protocols,
+            services.tpl,
+            crate::hid::HidDriver::new(services),
+        )
+        .unwrap();
+        ManagedHarness { driver, binding, pointer, drain_event, wait, closes, reenter, dispatch, signals, on_signal }
     }
 
     #[test]
-    fn drop_closes_event_and_protocol() {
-        static CLOSED_EVENTS: AtomicUsize = AtomicUsize::new(0);
-        static CLOSED_PROTOCOLS: AtomicUsize = AtomicUsize::new(0);
-        let services = mock_services(|protocols, events, _| {
-            protocols.expect_close_interface().returning(|_, _, _, _| {
-                CLOSED_PROTOCOLS.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            });
-            events.expect_close_event().returning(|_| {
-                CLOSED_EVENTS.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            });
-        });
-        drop(make_hid_device(services, mock_hid_io_protocol()));
-        assert_eq!(CLOSED_EVENTS.load(Ordering::SeqCst), 1);
-        assert_eq!(CLOSED_PROTOCOLS.load(Ordering::SeqCst), 1);
+    fn managed_start_discards_synchronous_reports_before_state_publication() {
+        let source = Source::new(true);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        assert_eq!(harness.signals.get(), 0);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                assert!(state.report_queue.state.lock().queue.is_empty());
+            })
+            .unwrap();
+        let pointer = harness.pointer.get();
+        let mut state = efi::protocols::absolute_pointer::State::default();
+        // SAFETY: the installed pointer interface and output state are live until Stop.
+        assert_eq!(unsafe { ((*pointer).get_state)(pointer, &mut state) }, efi::Status::NOT_READY);
+        source.send(42);
+        // SAFETY: the installed pointer interface and output state are live until Stop.
+        assert_eq!(unsafe { ((*pointer).get_state)(pointer, &mut state) }, efi::Status::SUCCESS);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                assert!(state.report_queue.state.lock().queue.is_empty());
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+        assert!(harness.driver.controllers().is_empty());
+        assert_eq!(harness.closes.get(), 1);
     }
 
     #[test]
-    fn new_cleans_up_on_register_callback_failure() {
-        extern "efiapi" fn failing_register(
-            _this: *const HidIoProtocol,
-            _callback: Option<HidIoReportCallback>,
-            _context: *mut c_void,
-        ) -> efi::Status {
-            efi::Status::DEVICE_ERROR
+    fn report_and_pointer_wait_callbacks_refuse_reentrant_stop() {
+        let source = Source::new(false);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        harness.reenter.set(true);
+        source.send(42);
+        harness.wait.borrow_mut().as_mut().unwrap()(crate::test_stubs::test_event(0x43));
+        harness.reenter.set(false);
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+    }
+
+    #[test]
+    fn managed_cleanup_failures_retain_receivers_and_open_usage_for_retry() {
+        for event_failure in [true, false] {
+            let source = Source::new(false);
+            let harness = managed(&source, event_failure, false);
+            assert_eq!(harness.start(), efi::Status::SUCCESS);
+            source.fail_unregister.set(!event_failure);
+            assert!(harness.stop().is_error());
+            assert_eq!(harness.driver.controllers(), vec![test_handle(2)]);
+            assert_eq!(harness.closes.get(), 0);
+            assert!(harness.wait.borrow().is_some());
+            harness
+                .driver
+                .with_shared_state(test_handle(2), |state| {
+                    let queue = state.report_queue.state.lock();
+                    assert!(queue.shutting_down);
+                    assert!(!state.report_queue.receivers.is_empty());
+                    assert!(queue.process_queue_event.is_some());
+                })
+                .unwrap();
+            assert_eq!(harness.stop(), efi::Status::SUCCESS);
+            assert_eq!(source.unregisters.get(), if event_failure { 1 } else { 2 });
+            assert_eq!(harness.closes.get(), 1);
         }
-        static CLOSED_EVENTS: AtomicUsize = AtomicUsize::new(0);
-        static CLOSED_PROTOCOLS: AtomicUsize = AtomicUsize::new(0);
+    }
 
-        let services = mock_services(|protocols, events, _| {
-            protocols.expect_open_interface().returning(|_, _, _, _| {
-                let protocol = mock_hid_io_protocol();
-                protocol.register_report_callback = failing_register;
-                Ok(protocol_ptr(protocol))
-            });
-            protocols.expect_close_interface().returning(|_, _, _, _| {
-                CLOSED_PROTOCOLS.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            });
-            events.expect_close_event().returning(|_| {
-                CLOSED_EVENTS.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            });
+    #[test]
+    fn receiver_cleanup_failure_retries_after_drain_event_is_closed() {
+        let source = Source::new(false);
+        let harness = managed_with(&source, false, false, |_, events, _| {
+            events
+                .expect_close_event()
+                .withf(|event| *event == crate::test_stubs::test_event(0x43))
+                .times(1)
+                .returning(|_| Err(EventError::InvalidParameter));
         });
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        assert!(harness.stop().is_error());
+        assert!(harness.drain_event.borrow().is_none());
+        assert!(harness.wait.borrow().is_some());
+        assert_eq!(harness.closes.get(), 0);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                let queue = state.report_queue.state.lock();
+                assert!(queue.shutting_down);
+                assert!(queue.process_queue_event.is_none());
+                assert!(!state.report_queue.receivers.is_empty());
+                assert!(!queue.shutdown_complete);
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+        assert!(harness.wait.borrow().is_none());
+        assert!(harness.driver.controllers().is_empty());
+        assert_eq!(source.unregisters.get(), 1);
+        assert_eq!(harness.closes.get(), 1);
+    }
 
-        let result = UefiHidIo::new(services, test_handle(0x1), test_handle(0x2), vec![ok_factory()]);
-        assert_eq!(result.err(), Some(efi::Status::DEVICE_ERROR));
-        assert_eq!(CLOSED_EVENTS.load(Ordering::SeqCst), 1);
-        assert_eq!(CLOSED_PROTOCOLS.load(Ordering::SeqCst), 1);
+    #[test]
+    fn failed_receiver_start_callbacks_do_not_dereference_reclaimed_handlers() {
+        let source = Source::new(false);
+        let harness = managed_with(&source, false, true, |_, events, _| {
+            events
+                .expect_close_event()
+                .withf(|event| *event == crate::test_stubs::test_event(0x43))
+                .times(2)
+                .returning(|_| Err(EventError::InvalidParameter));
+        });
+        assert_eq!(harness.start(), efi::Status::UNSUPPORTED);
+        assert!(harness.driver.controllers().is_empty());
+        assert_eq!(harness.closes.get(), 1);
+        harness.wait.borrow_mut().as_mut().unwrap()(crate::test_stubs::test_event(0x43));
+        assert_eq!(source.unregisters.get(), 0);
+    }
+
+    #[test]
+    fn unfinished_state_drop_retains_callback_context_without_firmware_calls() {
+        let source = Source::new(false);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        let services = mock_services(|protocols, events, _| {
+            protocols.expect_close_interface().never();
+            events.expect_close_event().never();
+        });
+        let device = UefiHidIo {
+            report_queue: ManuallyDrop::new(Box::new(ReportQueue::new(
+                services,
+                harness.driver.state_ref(test_handle(2)),
+            ))),
+        };
+        let queue = &**device.report_queue as *const ReportQueue;
+        drop(device);
+        // SAFETY: managed Drop deliberately retained the allocation because callbacks were not revoked.
+        assert!(unsafe { &*queue }.state.lock().shutting_down);
+        // SAFETY: no real producer or event holds this fixture; reclaim the deliberately retained Box.
+        drop(unsafe { Box::from_raw(queue.cast_mut()) });
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
     }
 }

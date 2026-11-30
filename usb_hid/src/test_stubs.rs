@@ -1,5 +1,4 @@
-//! Test stubs for protocol types whose `stub()` methods are not exposed
-//! from the upstream patina crate.
+//! ControllerDriver-backed controller fixtures and protocol stubs for USB HID tests.
 //!
 //! ## License
 //!
@@ -8,14 +7,216 @@
 //! SPDX-License-Identifier: Apache-2.0
 //!
 
-use core::ffi::c_void;
+use core::{cell::Cell, ffi::c_void, marker::PhantomData, ptr::NonNull};
 
-use alloc::boxed::Box;
+use crate::{
+    device::{UsbHidControllerState, UsbHidDevice},
+    driver::UsbHidDriver,
+};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use patina::component::service::{
     Service,
-    uefi_services::tpl::{MockTplServices, PreviousTpl, Tpl, TplServices},
+    uefi_services::{
+        controller_driver::{ControllerDriverRef, install_controller_driver},
+        event::{Event, MockEventServices},
+        handle::Handle,
+        protocol::{MockProtocolServices, ProtocolPtr},
+        timer_event::MockTimerEventServices,
+        tpl::{MockTplServices, PreviousTpl, Tpl, TplServices},
+    },
 };
 use r_efi::{efi, efi::protocols::usb_io};
+
+const CONFIG: [u8; 34] = [
+    9, 2, 34, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 0, 0, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 2, 0, 7, 5, 0x81, 3, 8, 0,
+    10,
+];
+
+fn test_handle(value: usize) -> Handle {
+    Handle::from_raw(core::ptr::without_provenance_mut(value)).unwrap()
+}
+
+/// Services are mocked, but ownership and shared accesses use the real ControllerDriver binding.
+pub(crate) struct TestDevice<'a> {
+    driver: ControllerDriverRef<UsbHidDriver>,
+    binding: NonNull<efi::protocols::driver_binding::Protocol>,
+    device: NonNull<UsbHidDevice>,
+    _source: PhantomData<&'a usb_io::Protocol>,
+}
+
+impl<'a> TestDevice<'a> {
+    pub(crate) fn new(usb: &'a usb_io::Protocol, report_descriptor: Vec<u8>) -> Self {
+        let binding = Rc::new(Cell::new(core::ptr::null_mut()));
+        let device = Rc::new(Cell::new(core::ptr::null_mut()));
+        let observed_binding = binding.clone();
+        let observed_device = device.clone();
+        let usb = usb as *const usb_io::Protocol;
+        let controller = test_handle(2);
+        let mut protocols = MockProtocolServices::new();
+        protocols.expect_register_agent().returning(|| Ok(test_handle(1)));
+        protocols.expect_image_handle().returning(|| test_handle(3));
+        protocols.expect_install_interface().returning_st(move |handle, guid, interface| {
+            if guid == efi::protocols::driver_binding::PROTOCOL_GUID {
+                observed_binding.set(interface.as_raw().cast());
+            } else {
+                assert_eq!(guid, patina::vendor_protocols::hid_io::HID_IO_PROTOCOL_GUID);
+                observed_device.set(interface.as_raw().cast());
+            }
+            Ok(handle.unwrap())
+        });
+        protocols.expect_open_interface().returning_st(move |_, guid, _, _| {
+            assert_eq!(guid, usb_io::PROTOCOL_GUID);
+            Ok(ProtocolPtr::from_raw(usb.cast_mut().cast()).unwrap())
+        });
+        protocols.expect_close_interface().returning(|_, _, _, _| Ok(()));
+        protocols.expect_uninstall_interface().returning(|_, _, _| Ok(()));
+        let mut events = MockEventServices::new();
+        events.expect_close_event().returning(|_| Ok(()));
+        let mut timers = MockTimerEventServices::new();
+        timers.expect_create_timer_event().returning(|_, _| Ok(Event::from_raw(0x42usize as *mut c_void).unwrap()));
+        timers.expect_set_timer().returning(|_, _| Ok(()));
+        let protocols: Service<dyn patina::component::service::uefi_services::protocol::ProtocolServices> =
+            Service::mock(Box::new(protocols));
+        let tpl = mock_tpl_services();
+        let driver = install_controller_driver(
+            protocols,
+            tpl,
+            UsbHidDriver::new(protocols, Service::mock(Box::new(events)), Service::mock(Box::new(timers)), tpl),
+        )
+        .unwrap();
+        let binding = NonNull::<efi::protocols::driver_binding::Protocol>::new(binding.get()).unwrap();
+        // SAFETY: the ControllerDriver-installed binding and USB protocol remain live throughout construction.
+        let status = unsafe { (binding.as_ref().start)(binding.as_ptr(), controller.as_raw(), core::ptr::null_mut()) };
+        assert_eq!(status, efi::Status::SUCCESS);
+        let fixture = Self { driver, binding, device: NonNull::new(device.get()).unwrap(), _source: PhantomData };
+        fixture.configure_state(|context| {
+            context.descriptors.report_descriptor = report_descriptor;
+        });
+        fixture
+    }
+
+    pub(crate) fn hid_io(&self) -> *const patina::vendor_protocols::hid_io::HidIoProtocol {
+        self.device.as_ptr().cast()
+    }
+
+    pub(crate) fn wrapper(&self) -> *const UsbHidDevice {
+        self.device.as_ptr()
+    }
+
+    pub(crate) fn with_state<R>(&self, f: impl FnOnce(&UsbHidControllerState) -> R) -> R {
+        self.driver.with_shared_state(test_handle(2), f).unwrap()
+    }
+
+    pub(crate) fn configure_state(&self, f: impl FnOnce(&mut UsbHidControllerState)) {
+        self.driver.with_state(test_handle(2), f).unwrap();
+    }
+
+    pub(crate) fn with_protocol<R>(&self, f: impl FnOnce(&UsbHidControllerState, &usb_io::Protocol) -> R) -> R {
+        self.driver.with_shared_controller(test_handle(2), f).unwrap()
+    }
+
+    pub(crate) fn recover(&self) {
+        self.with_protocol(crate::interrupt_transfers::recovery_timer_notify);
+    }
+}
+
+impl Drop for TestDevice<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the ControllerDriver binding and mock USB source remain live until this fixture is dropped.
+        let _ = unsafe {
+            (self.binding.as_ref().stop)(self.binding.as_ptr(), test_handle(2).as_raw(), 0, core::ptr::null_mut())
+        };
+    }
+}
+
+/// Handles descriptor reads performed during real ControllerDriver startup without affecting operation counters.
+///
+/// # Safety
+/// `data` must be writable for `length` bytes when this is a descriptor request.
+pub(crate) unsafe fn read_controller_descriptor(
+    request: &usb_io::DeviceRequest,
+    data: *mut c_void,
+    length: usize,
+) -> Option<efi::Status> {
+    if request.request != 6 {
+        return None;
+    }
+    let bytes: &[u8] = match request.value >> 8 {
+        2 => &CONFIG,
+        0x22 => &[5, 1],
+        _ => return None,
+    };
+    assert_eq!(length, bytes.len());
+    // SAFETY: the caller supplies a descriptor buffer of the checked length.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast(), length) };
+    Some(efi::Status::SUCCESS)
+}
+
+pub(crate) fn controller_usb_io_stub() -> usb_io::Protocol {
+    unsafe extern "efiapi" fn interface(
+        _: *mut usb_io::Protocol,
+        output: *mut usb_io::InterfaceDescriptor,
+    ) -> efi::Status {
+        // SAFETY: startup provides a valid descriptor output buffer.
+        unsafe {
+            *output = usb_io::InterfaceDescriptor {
+                length: 9,
+                num_endpoints: 1,
+                interface_class: 3,
+                ..crate::usb_hid_defs::empty_usb_interface_descriptor()
+            }
+        };
+        efi::Status::SUCCESS
+    }
+    unsafe extern "efiapi" fn endpoint(
+        _: *mut usb_io::Protocol,
+        _: u8,
+        output: *mut usb_io::EndpointDescriptor,
+    ) -> efi::Status {
+        // SAFETY: startup provides a valid descriptor output buffer.
+        unsafe {
+            *output = usb_io::EndpointDescriptor {
+                length: 7,
+                endpoint_address: 0x81,
+                attributes: 3,
+                max_packet_size: 8,
+                interval: 10,
+                ..crate::usb_hid_defs::empty_usb_endpoint_descriptor()
+            }
+        };
+        efi::Status::SUCCESS
+    }
+    unsafe extern "efiapi" fn config(_: *mut usb_io::Protocol, output: *mut usb_io::ConfigDescriptor) -> efi::Status {
+        // SAFETY: startup provides a valid descriptor output buffer.
+        unsafe {
+            *output = usb_io::ConfigDescriptor {
+                length: 9,
+                total_length: CONFIG.len() as u16,
+                configuration_value: 1,
+                ..crate::usb_hid_defs::empty_usb_config_descriptor()
+            }
+        };
+        efi::Status::SUCCESS
+    }
+    unsafe extern "efiapi" fn control(
+        _: *mut usb_io::Protocol,
+        request: *mut usb_io::DeviceRequest,
+        _: usb_io::DataDirection,
+        _: u32,
+        data: *mut c_void,
+        length: usize,
+        _: *mut u32,
+    ) -> efi::Status {
+        // SAFETY: startup supplies a valid request and writable descriptor buffer.
+        unsafe { read_controller_descriptor(&*request, data, length) }.expect("unexpected control transfer")
+    }
+    let mut protocol = usb_io_stub();
+    protocol.get_interface_descriptor = interface;
+    protocol.get_endpoint_descriptor = endpoint;
+    protocol.get_config_descriptor = config;
+    protocol.control_transfer = control;
+    protocol
+}
 
 pub(crate) fn mock_tpl_services() -> Service<dyn TplServices> {
     let mut tpl = MockTplServices::new();

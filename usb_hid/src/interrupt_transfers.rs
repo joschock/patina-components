@@ -12,7 +12,10 @@ use r_efi::{efi, efi::protocols::usb_io};
 
 use patina::component::service::uefi_services::timer_event::TimerType;
 
-use crate::{control_transfers, device::UsbHidDevice};
+use crate::{
+    control_transfers,
+    device::{UsbHidControllerState, UsbHidDevice},
+};
 
 /// Delay before re-submitting after a transfer error.
 /// 100ms matches the standard EDKII `EFI_USB_INTERRUPT_DELAY`.
@@ -23,45 +26,51 @@ const RECOVERY_DELAY: Duration = Duration::from_millis(100);
 ///
 /// Registered as the closure body of the device's recovery timer event.
 ///
-/// # Safety
-///
-/// `device` must be null or point to a valid [`UsbHidDevice`]. The recovery event
-/// must be closed before the device is freed.
-pub(crate) unsafe fn recovery_timer_notify(device: *mut UsbHidDevice) {
-    // SAFETY: caller guarantees device is null or valid.
-    let Some(device) = (unsafe { device.as_ref() }) else {
-        return;
-    };
-
+pub(crate) fn recovery_timer_notify(device: &UsbHidControllerState, usb_io: &usb_io::Protocol) {
     // If the callback was unregistered while the timer was armed, do not re-submit.
-    if device.state.lock().report_callback.callback.is_none() {
+    let should_recover = {
+        let state = device.mutable.lock();
+        !state.unregistering && state.report_callback.callback.is_some()
+    };
+    if !should_recover {
         return;
     }
 
-    if let Err(status) = initiate_async_interrupt_input_transfers(device) {
+    if let Err(status) = initiate_async_interrupt_input_transfers(device, usb_io) {
         log::warn!("USB HID: recovery re-submit failed: {status:x?}");
     }
 }
 
 /// Initiates input reports from the endpoint by scheduling an async interrupt
 /// transfer to poll the device.
-pub fn initiate_async_interrupt_input_transfers(device: &UsbHidDevice) -> Result<(), efi::Status> {
-    // SAFETY: usb_io was opened BY_DRIVER and is valid for the device's lifetime.
-    let usb_io = unsafe { &*device.usb_io };
-
-    // SAFETY: usb_io was opened BY_DRIVER and is valid; transfer parameters are valid.
+pub fn initiate_async_interrupt_input_transfers(
+    device: &UsbHidControllerState,
+    usb_io: &usb_io::Protocol,
+) -> Result<(), efi::Status> {
+    let context = {
+        let mut state = device.mutable.lock();
+        if state.transfer_active {
+            return Err(efi::Status::ALREADY_STARTED);
+        }
+        let protocol = state.protocol.as_ref().ok_or(efi::Status::NOT_STARTED)?;
+        let context = (protocol.interface() as *const UsbHidDevice).cast_mut().cast();
+        state.transfer_active = true;
+        context
+    };
+    // SAFETY: the caller holds the USB IO usage; transfer parameters and callback context are valid.
     let status = unsafe {
         (usb_io.async_interrupt_transfer)(
-            device.usb_io,
+            (usb_io as *const usb_io::Protocol).cast_mut(),
             device.descriptors.int_in_endpoint_descriptor.endpoint_address,
             true.into(),
             device.descriptors.int_in_endpoint_descriptor.interval as usize,
             device.descriptors.int_in_endpoint_descriptor.max_packet_size as usize,
             Some(on_report_interrupt_complete),
-            (device as *const UsbHidDevice).cast_mut().cast::<c_void>(),
+            context,
         )
     };
     if status != efi::Status::SUCCESS {
+        device.mutable.lock().transfer_active = false;
         return Err(status);
     }
 
@@ -69,15 +78,15 @@ pub fn initiate_async_interrupt_input_transfers(device: &UsbHidDevice) -> Result
 }
 
 /// Shuts down async interrupt transfers.
-pub fn shutdown_async_interrupt_input_transfers(device: &UsbHidDevice) -> Result<(), efi::Status> {
-    // SAFETY: usb_io is valid for the device's lifetime.
-    let usb_io = unsafe { &*device.usb_io };
-
+pub fn shutdown_async_interrupt_input_transfers(
+    device: &UsbHidControllerState,
+    usb_io: &usb_io::Protocol,
+) -> Result<(), efi::Status> {
     // Cancel the async interrupt transfer.
-    // SAFETY: usb_io is valid; cancellation parameters are valid.
+    // SAFETY: the caller holds the USB IO usage; cancellation parameters are valid.
     let status = unsafe {
         (usb_io.async_interrupt_transfer)(
-            device.usb_io,
+            (usb_io as *const usb_io::Protocol).cast_mut(),
             device.descriptors.int_in_endpoint_descriptor.endpoint_address,
             false.into(),
             0,
@@ -88,19 +97,15 @@ pub fn shutdown_async_interrupt_input_transfers(device: &UsbHidDevice) -> Result
     };
     if status != efi::Status::SUCCESS && status != efi::Status::NOT_FOUND {
         log::warn!("USB HID: unexpected error shutting down async transfer: {status:x?}");
+        return Err(status);
     }
+    device.mutable.lock().transfer_active = false;
 
     Ok(())
 }
 
-/// Interrupt completion callback. Invoked by the USB bus driver when data
-/// arrives on the interrupt-in endpoint (or on error).
-///
-/// # Safety
-///
-/// `context` must be a valid pointer to a [`UsbHidDevice`] that was set
-/// during transfer initiation. `data` must be valid for `data_length` bytes
-/// when `result` indicates success.
+// The installed wrapper outlives cancellation. Resolve ControllerDriver state before touching controller data,
+// including callbacks delivered synchronously while Stop has exclusive access to the controller state.
 unsafe extern "efiapi" fn on_report_interrupt_complete(
     data: *mut c_void,
     data_length: usize,
@@ -110,41 +115,41 @@ unsafe extern "efiapi" fn on_report_interrupt_complete(
     if context.is_null() {
         return efi::Status::INVALID_PARAMETER;
     }
+    // SAFETY: the installed HidIo wrapper is not uninstalled until async cancellation succeeds.
+    let device = unsafe { &*UsbHidDevice::from_hid_io_protocol(context.cast()) };
+    device
+        .with_controller(|device, usb_io| complete_report(device, usb_io, data, data_length, result))
+        .unwrap_or_else(|status| status)
+}
 
-    // SAFETY: context is a pointer to UsbHidDevice set during transfer initiation.
-    let device = unsafe { &*(context as *const UsbHidDevice) };
+fn complete_report(
+    device: &UsbHidControllerState,
+    usb_io: &usb_io::Protocol,
+    data: *mut c_void,
+    data_length: usize,
+    result: u32,
+) -> efi::Status {
+    if device.mutable.lock().unregistering {
+        return efi::Status::SUCCESS;
+    }
 
     if result != usb_io::NOERROR {
         // Handle stall by clearing the endpoint halt.
         if (result & usb_io::ERR_STALL) != 0 {
-            // SAFETY: usb_io is valid for the device's lifetime.
-            let usb_io = unsafe { &*device.usb_io };
             let _ = control_transfers::usb_clear_endpoint_halt(
                 usb_io,
                 device.descriptors.int_in_endpoint_descriptor.endpoint_address,
             );
         }
 
-        // Cancel the current async transfer and re-submit.
-        // SAFETY: usb_io is valid for the device's lifetime.
-        let usb_io = unsafe { &*device.usb_io };
-        // SAFETY: usb_io is valid; cancelling the current async transfer.
-        let _ = unsafe {
-            (usb_io.async_interrupt_transfer)(
-                device.usb_io,
-                device.descriptors.int_in_endpoint_descriptor.endpoint_address,
-                false.into(),
-                0,
-                0,
-                None,
-                core::ptr::null_mut(),
-            )
-        };
+        if shutdown_async_interrupt_input_transfers(device, usb_io).is_err() {
+            return efi::Status::DEVICE_ERROR;
+        }
 
         // Arm the recovery timer for delayed re-submission.
-        let recovery_event = device.state.lock().recovery_event;
+        let recovery_event = device.mutable.lock().recovery_event;
         if let Some(event) = recovery_event {
-            let _ = device.timer_services.set_timer(event, TimerType::Relative(RECOVERY_DELAY));
+            let _ = device.services.timers.set_timer(event, TimerType::Relative(RECOVERY_DELAY));
         }
 
         return efi::Status::DEVICE_ERROR;
@@ -158,7 +163,7 @@ unsafe extern "efiapi" fn on_report_interrupt_complete(
         return efi::Status::SUCCESS;
     }
 
-    let report_callback = device.state.lock().report_callback;
+    let report_callback = device.mutable.lock().report_callback;
     if let Some(callback) = report_callback.callback {
         // SAFETY: callback was registered via HidIo protocol; data and context are valid.
         unsafe { callback(data_length as u16, data, report_callback.context) };
@@ -184,11 +189,7 @@ mod test {
         },
     };
 
-    use crate::{
-        device::{UsbHidDescriptors, UsbHidDevice, UsbHidState},
-        hid_io_impl,
-        usb_hid_defs::{empty_usb_endpoint_descriptor, empty_usb_interface_descriptor},
-    };
+    use crate::test_stubs::TestDevice;
 
     // ---- Mock USB IO ----
 
@@ -221,6 +222,11 @@ mod test {
         _data_length: usize,
         _status: *mut u32,
     ) -> efi::Status {
+        // SAFETY: the driver supplies a valid request and descriptor buffer for startup reads.
+        if let Some(status) = unsafe { crate::test_stubs::read_controller_descriptor(&*_request, _data, _data_length) }
+        {
+            return status;
+        }
         // SAFETY: this points to a valid MockUsbIo on the test stack.
         let mock = unsafe { MockUsbIo::from_this(this) };
         mock.control_call_count.set(mock.control_call_count.get() + 1);
@@ -243,7 +249,7 @@ mod test {
     }
 
     fn make_mock_usb_io(control_status: efi::Status, async_status: efi::Status) -> MockUsbIo {
-        let mut protocol = crate::test_stubs::usb_io_stub();
+        let mut protocol = crate::test_stubs::controller_usb_io_stub();
         protocol.control_transfer = mock_control_transfer;
         protocol.async_interrupt_transfer = mock_async_interrupt_transfer;
         MockUsbIo {
@@ -257,33 +263,8 @@ mod test {
 
     // ---- Timer services for tests ----
 
-    fn noop_timer_services() -> Service<dyn TimerEventServices> {
-        let mut mock = MockTimerEventServices::new();
-        mock.expect_set_timer().returning(|_, _| Ok(()));
-        Service::mock(Box::new(mock))
-    }
-
-    fn make_device(usb_io: &MockUsbIo) -> Box<UsbHidDevice> {
-        Box::new(UsbHidDevice {
-            hid_io: hid_io_impl::new_hid_io_protocol(),
-            usb_io: &usb_io.protocol as *const usb_io::Protocol as *mut usb_io::Protocol,
-            descriptors: UsbHidDescriptors {
-                interface_descriptor: empty_usb_interface_descriptor(),
-                int_in_endpoint_descriptor: usb_io::EndpointDescriptor {
-                    endpoint_address: 0x81,
-                    interval: 10,
-                    max_packet_size: 8,
-                    ..empty_usb_endpoint_descriptor()
-                },
-                report_descriptor: vec![0x05, 0x01],
-            },
-            timer_services: noop_timer_services(),
-            state: patina::uefi::tpl_mutex::TplMutex::new(
-                crate::test_stubs::mock_tpl_services(),
-                patina::uefi::boot_services::tpl::Tpl::NOTIFY,
-                UsbHidState::default(),
-            ),
-        })
+    fn make_device(usb_io: &MockUsbIo) -> TestDevice<'_> {
+        TestDevice::new(&usb_io.protocol, vec![0x05, 0x01])
     }
 
     // ---- initiate tests ----
@@ -292,17 +273,15 @@ mod test {
     fn initiate_transfers_succeeds() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
-        assert!(initiate_async_interrupt_input_transfers(&device).is_ok());
+        assert!(device.with_protocol(initiate_async_interrupt_input_transfers).is_ok());
         assert_eq!(mock_usb.async_call_count.get(), 1);
-        core::mem::forget(device);
     }
 
     #[test]
     fn initiate_transfers_returns_error_on_failure() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::DEVICE_ERROR);
         let device = make_device(&mock_usb);
-        assert_eq!(initiate_async_interrupt_input_transfers(&device), Err(efi::Status::DEVICE_ERROR),);
-        core::mem::forget(device);
+        assert_eq!(device.with_protocol(initiate_async_interrupt_input_transfers), Err(efi::Status::DEVICE_ERROR),);
     }
 
     // ---- shutdown tests ----
@@ -311,26 +290,22 @@ mod test {
     fn shutdown_transfers_succeeds() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
-        assert!(shutdown_async_interrupt_input_transfers(&device).is_ok());
+        assert!(device.with_protocol(shutdown_async_interrupt_input_transfers).is_ok());
         assert_eq!(mock_usb.async_call_count.get(), 1);
-        core::mem::forget(device);
     }
 
     #[test]
     fn shutdown_transfers_tolerates_not_found() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::NOT_FOUND);
         let device = make_device(&mock_usb);
-        assert!(shutdown_async_interrupt_input_transfers(&device).is_ok());
-        core::mem::forget(device);
+        assert!(device.with_protocol(shutdown_async_interrupt_input_transfers).is_ok());
     }
 
     #[test]
-    fn shutdown_transfers_tolerates_unexpected_error() {
+    fn shutdown_transfers_propagates_unexpected_error() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::DEVICE_ERROR);
         let device = make_device(&mock_usb);
-        // shutdown always returns Ok even on unexpected errors (it just logs a warning).
-        assert!(shutdown_async_interrupt_input_transfers(&device).is_ok());
-        core::mem::forget(device);
+        assert_eq!(device.with_protocol(shutdown_async_interrupt_input_transfers), Err(efi::Status::DEVICE_ERROR));
     }
 
     // ---- on_report_interrupt_complete tests ----
@@ -354,7 +329,7 @@ mod test {
     fn callback_usb_error_returns_device_error_and_arms_timer() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
-        let device_ptr = (&*device as *const UsbHidDevice).cast_mut();
+        let device_ptr = device.hid_io().cast_mut();
         // SAFETY: device_ptr is a valid UsbHidDevice.
         let status = unsafe {
             on_report_interrupt_complete(
@@ -369,14 +344,13 @@ mod test {
         assert_eq!(mock_usb.async_call_count.get(), 1);
         // Should not have called control transfer (no stall).
         assert_eq!(mock_usb.control_call_count.get(), 0);
-        core::mem::forget(device);
     }
 
     #[test]
     fn callback_stall_error_clears_halt_and_arms_timer() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
-        let device_ptr = (&*device as *const UsbHidDevice).cast_mut();
+        let device_ptr = device.hid_io().cast_mut();
         // SAFETY: device_ptr is a valid UsbHidDevice.
         let status = unsafe {
             on_report_interrupt_complete(core::ptr::null_mut(), 0, device_ptr as *mut c_void, usb_io::ERR_STALL)
@@ -386,14 +360,13 @@ mod test {
         assert_eq!(mock_usb.control_call_count.get(), 1);
         // Should have called async transfer once (cancel only; re-submit is via recovery timer).
         assert_eq!(mock_usb.async_call_count.get(), 1);
-        core::mem::forget(device);
     }
 
     #[test]
     fn callback_data_length_exceeds_u16_max_returns_device_error() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
-        let device_ptr = (&*device as *const UsbHidDevice).cast_mut();
+        let device_ptr = device.hid_io().cast_mut();
         // SAFETY: device_ptr is a valid UsbHidDevice.
         let status = unsafe {
             on_report_interrupt_complete(
@@ -404,40 +377,37 @@ mod test {
             )
         };
         assert_eq!(status, efi::Status::DEVICE_ERROR);
-        core::mem::forget(device);
     }
 
     #[test]
     fn callback_zero_length_returns_success() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
-        let device_ptr = (&*device as *const UsbHidDevice).cast_mut();
+        let device_ptr = device.hid_io().cast_mut();
         // SAFETY: device_ptr is a valid UsbHidDevice.
         let status = unsafe {
             on_report_interrupt_complete(core::ptr::null_mut(), 0, device_ptr as *mut c_void, usb_io::NOERROR)
         };
         assert_eq!(status, efi::Status::SUCCESS);
-        core::mem::forget(device);
     }
 
     #[test]
     fn callback_null_data_returns_success() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
-        let device_ptr = (&*device as *const UsbHidDevice).cast_mut();
+        let device_ptr = device.hid_io().cast_mut();
         // SAFETY: device_ptr is a valid UsbHidDevice.
         let status = unsafe {
             on_report_interrupt_complete(core::ptr::null_mut(), 8, device_ptr as *mut c_void, usb_io::NOERROR)
         };
         assert_eq!(status, efi::Status::SUCCESS);
-        core::mem::forget(device);
     }
 
     #[test]
     fn callback_no_registered_callback_returns_success() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
-        let device_ptr = (&*device as *const UsbHidDevice).cast_mut();
+        let device_ptr = device.hid_io().cast_mut();
         let report = [0xAAu8; 4];
         // No callback registered — should silently succeed.
         // SAFETY: device_ptr is a valid UsbHidDevice.
@@ -450,7 +420,6 @@ mod test {
             )
         };
         assert_eq!(status, efi::Status::SUCCESS);
-        core::mem::forget(device);
     }
 
     // Shared atomic counters for the test callback below.
@@ -473,8 +442,8 @@ mod test {
 
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
-        device.state.lock().report_callback.callback = Some(counting_callback);
-        let device_ptr = (&*device as *const UsbHidDevice).cast_mut();
+        device.with_state(|context| context.mutable.lock().report_callback.callback = Some(counting_callback));
+        let device_ptr = device.hid_io().cast_mut();
         let report = [0x10u8, 0x20, 0x30];
         // SAFETY: device_ptr is a valid UsbHidDevice; report is valid.
         let status = unsafe {
@@ -488,7 +457,6 @@ mod test {
         assert_eq!(status, efi::Status::SUCCESS);
         assert_eq!(CALLBACK_INVOCATIONS.load(Ordering::SeqCst), 1);
         assert_eq!(CALLBACK_REPORT_SIZE.load(Ordering::SeqCst), 3);
-        core::mem::forget(device);
     }
 
     // ---- Timer-based recovery tests ----
@@ -506,16 +474,16 @@ mod test {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             });
+        mock.expect_set_timer().withf(|_, timer_type| *timer_type == TimerType::Cancel).returning(|_, _| Ok(()));
         Service::mock(Box::new(mock))
     }
 
-    fn make_device_with_timer(
-        usb_io: &MockUsbIo,
-        timer_services: Service<dyn TimerEventServices>,
-    ) -> Box<UsbHidDevice> {
-        let mut device = make_device(usb_io);
-        device.timer_services = timer_services;
-        device.state.lock().recovery_event = Some(sentinel_event());
+    fn make_device_with_timer(usb_io: &MockUsbIo, timer_services: Service<dyn TimerEventServices>) -> TestDevice<'_> {
+        let device = make_device(usb_io);
+        device.configure_state(|context| {
+            context.services.timers = timer_services;
+            context.mutable.lock().recovery_event = Some(sentinel_event());
+        });
         device
     }
 
@@ -524,7 +492,7 @@ mod test {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         let device = make_device_with_timer(&mock_usb, recording_timer_services(&CALLS));
-        let device_ptr = (&*device as *const UsbHidDevice).cast_mut();
+        let device_ptr = device.hid_io().cast_mut();
         // SAFETY: device_ptr is a valid UsbHidDevice.
         let status = unsafe { on_report_interrupt_complete(core::ptr::null_mut(), 0, device_ptr as *mut c_void, 0x01) };
         assert_eq!(status, efi::Status::DEVICE_ERROR);
@@ -532,7 +500,6 @@ mod test {
         assert_eq!(mock_usb.async_call_count.get(), 1);
         // Recovery timer should have been armed.
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
-        core::mem::forget(device);
     }
 
     #[test]
@@ -540,7 +507,7 @@ mod test {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         let device = make_device_with_timer(&mock_usb, recording_timer_services(&CALLS));
-        let device_ptr = (&*device as *const UsbHidDevice).cast_mut();
+        let device_ptr = device.hid_io().cast_mut();
         // SAFETY: device_ptr is a valid UsbHidDevice.
         let status = unsafe {
             on_report_interrupt_complete(core::ptr::null_mut(), 0, device_ptr as *mut c_void, usb_io::ERR_STALL)
@@ -552,7 +519,6 @@ mod test {
         assert_eq!(mock_usb.async_call_count.get(), 1);
         // Recovery timer should have been armed.
         assert_eq!(CALLS.load(Ordering::SeqCst), 1);
-        core::mem::forget(device);
     }
 
     #[test]
@@ -560,14 +526,11 @@ mod test {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
         // No callback registered — simulates unregister having cleared it.
-        assert!(device.state.lock().report_callback.callback.is_none());
-        let device_ptr = (&*device as *const UsbHidDevice).cast_mut();
+        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_none()));
         // Simulate the recovery timer firing.
-        // SAFETY: device_ptr is a valid UsbHidDevice.
-        unsafe { recovery_timer_notify(device_ptr) };
+        device.recover();
         // Should NOT have attempted to re-submit async transfers.
         assert_eq!(mock_usb.async_call_count.get(), 0);
-        core::mem::forget(device);
     }
 
     #[test]
@@ -597,7 +560,7 @@ mod test {
         unsafe extern "efiapi" fn unregister_on_report(_size: u16, _data: *mut c_void, context: *mut c_void) {
             // SAFETY: context points to the device allocated below and remains live throughout recovery.
             let device = unsafe { &*context.cast::<UsbHidDevice>() };
-            assert!(device.state.try_lock().is_ok());
+            assert!(device.with_controller(|context, _| context.mutable.try_lock().is_ok()).unwrap());
             // SAFETY: the protocol and matching callback are valid.
             let status =
                 unsafe { (device.hid_io.unregister_report_callback)(&device.hid_io, Some(unregister_on_report)) };
@@ -606,19 +569,14 @@ mod test {
 
         let mut mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         mock_usb.protocol.async_interrupt_transfer = submit_and_complete;
-        let device_ptr = Box::into_raw(make_device(&mock_usb));
-        // SAFETY: device_ptr remains allocated until all synchronous test callbacks return.
-        let device = unsafe { &*device_ptr };
-        {
-            let mut state = device.state.lock();
+        let device = make_device(&mock_usb);
+        device.with_state(|context| {
+            let mut state = context.mutable.lock();
             state.report_callback.callback = Some(unregister_on_report);
-            state.report_callback.context = device_ptr.cast();
-        }
-        // SAFETY: device_ptr is live; the mock synchronously preempts recovery with report delivery.
-        unsafe { recovery_timer_notify(device_ptr) };
-        assert!(device.state.lock().report_callback.callback.is_none());
+            state.report_callback.context = device.wrapper().cast_mut().cast();
+        });
+        device.recover();
+        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_none()));
         assert_eq!(mock_usb.async_call_count.get(), 2);
-        // SAFETY: all callbacks returned and the mock retains no pointers.
-        drop(unsafe { Box::from_raw(device_ptr) });
     }
 }

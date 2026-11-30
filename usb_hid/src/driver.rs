@@ -1,4 +1,4 @@
-//! USB HID driver binding implementation.
+//! USB HID controller driver.
 //!
 //! ## License
 //!
@@ -7,125 +7,69 @@
 //! SPDX-License-Identifier: Apache-2.0
 //!
 use alloc::boxed::Box;
-
 use patina::{
     component::service::{
         Service,
         uefi_services::{
-            driver_binding::DriverBinding,
-            event::{EventError, EventServices},
-            handle::Handle,
-            protocol::{OpenAttributes, ProtocolError, ProtocolPtr, ProtocolServices},
-            timer_event::{TimerEventServices, TimerEventServicesExt, TimerType, Tpl},
+            controller_driver::{ControllerDriver, StartContext, StopContext, SupportedContext},
+            event::EventServices,
+            protocol::{ProtocolError, ProtocolServices, ProtocolServicesExt},
+            timer_event::{TimerEventServices, TimerEventServicesExt, Tpl},
             tpl::TplServices,
         },
     },
     error::EfiError,
-    uefi::{device_path::walker::BorrowedDevicePathWalker, tpl_mutex::TplMutex},
-    vendor_protocols::hid_io,
+    uefi::tpl_mutex::TplMutex,
 };
 use r_efi::{efi, efi::protocols::usb_io};
 
-use crate::{control_transfers, descriptors, device::UsbHidDevice, hid_io_impl, interrupt_transfers, usb_hid_defs::*};
+use crate::{
+    control_transfers, descriptors,
+    device::{UsbHidDevice, UsbHidMutableState, UsbHidServices},
+    hid_io_impl, interrupt_transfers,
+    usb_hid_defs::*,
+};
 
-/// USB HID driver that implements the Patina UEFI Services driver binding.
+pub use crate::device::UsbHidControllerState;
+
 pub struct UsbHidDriver {
-    protocols: Service<dyn ProtocolServices>,
-    events: Service<dyn EventServices>,
-    timers: Service<dyn TimerEventServices>,
+    services: UsbHidServices,
     tpl: Service<dyn TplServices>,
 }
 
 impl UsbHidDriver {
-    /// Creates a new USB HID driver using the given UEFI services.
     pub fn new(
         protocols: Service<dyn ProtocolServices>,
         events: Service<dyn EventServices>,
         timers: Service<dyn TimerEventServices>,
         tpl: Service<dyn TplServices>,
     ) -> Self {
-        Self { protocols, events, timers, tpl }
+        Self { services: UsbHidServices { protocols, events, timers }, tpl }
     }
+}
 
-    fn close_usb_io(&self, agent: Handle, controller: Handle) {
-        if let Err(error) =
-            self.protocols.close_interface(controller, usb_io::PROTOCOL_GUID.into(), agent, Some(controller))
-        {
-            log::error!("USB HID: error closing USB IO protocol: {error:?}");
+impl ControllerDriver for UsbHidDriver {
+    type Protocol = usb_io::Protocol;
+    type State = UsbHidControllerState;
+
+    fn supported(&self, context: &SupportedContext<'_, Self>) -> Result<(), ProtocolError> {
+        let mut descriptor = empty_usb_interface_descriptor();
+        let protocol = context.protocol();
+        // SAFETY: ControllerDriver holds the USB IO usage and descriptor is a valid output buffer.
+        let status = unsafe {
+            (protocol.get_interface_descriptor)((protocol as *const usb_io::Protocol).cast_mut(), &mut descriptor)
+        };
+        if status == efi::Status::SUCCESS && descriptor.interface_class == CLASS_HID {
+            Ok(())
+        } else {
+            Err(ProtocolError::NotFound)
         }
     }
-}
 
-fn event_to_protocol_error(error: EventError) -> ProtocolError {
-    ProtocolError::from(EfiError::from(error))
-}
-
-fn is_usb_hid(usb_io_protocol: &usb_io::Protocol) -> bool {
-    let mut interface_descriptor = empty_usb_interface_descriptor();
-    // SAFETY: usb_io_protocol and interface_descriptor are valid.
-    let status = unsafe {
-        (usb_io_protocol.get_interface_descriptor)(
-            usb_io_protocol as *const usb_io::Protocol as *mut usb_io::Protocol,
-            &mut interface_descriptor,
-        )
-    };
-    status == efi::Status::SUCCESS && interface_descriptor.interface_class == CLASS_HID
-}
-
-impl DriverBinding for UsbHidDriver {
-    /// Tests whether the controller is a USB HID interface.
-    fn supported(
-        &self,
-        agent: Handle,
-        controller: Handle,
-        _remaining_device_path: Option<BorrowedDevicePathWalker<'_>>,
-    ) -> Result<(), ProtocolError> {
-        // Open BY_DRIVER to confirm the device is not already managed.
-        let usb_io = self.protocols.open_interface(
-            controller,
-            usb_io::PROTOCOL_GUID.into(),
-            agent,
-            OpenAttributes::ByDriver { controller: Some(controller) },
-        )?;
-        // SAFETY: the protocol database returned a USB IO interface that is still opened BY_DRIVER.
-        let supported = is_usb_hid(unsafe { &*usb_io.as_raw().cast::<usb_io::Protocol>() });
-        self.close_usb_io(agent, controller);
-        if supported { Ok(()) } else { Err(ProtocolError::NotFound) }
-    }
-
-    /// Starts USB HID support for the controller and installs HidIo on it.
-    fn start(
-        &self,
-        agent: Handle,
-        controller: Handle,
-        _remaining_device_path: Option<BorrowedDevicePathWalker<'_>>,
-    ) -> Result<(), ProtocolError> {
-        log::trace!("USB HID: start on controller {:?}", controller);
-
-        // Open USB IO BY_DRIVER for the lifetime of the device. It is closed explicitly in stop
-        // (or on any error path below), so the scoped ProtocolGuard is not used here.
-        let usb_io_ptr = self
-            .protocols
-            .open_interface(
-                controller,
-                usb_io::PROTOCOL_GUID.into(),
-                agent,
-                OpenAttributes::ByDriver { controller: Some(controller) },
-            )?
-            .as_raw() as *mut usb_io::Protocol;
-        // SAFETY: the protocol database returned a non-null USB IO interface that remains valid while opened BY_DRIVER.
-        let usb_io = unsafe { &*usb_io_ptr };
-
-        let descriptors = match descriptors::read_descriptors(usb_io) {
-            Ok(descriptors) => descriptors,
-            Err(status) => {
-                log::error!("USB HID: failed to read descriptors: {status:x?}");
-                self.close_usb_io(agent, controller);
-                return Err(EfiError::from(status).into());
-            }
-        };
-
-        // Boot devices: explicitly set report protocol mode.
+    fn start(&self, context: &StartContext<'_, Self>) -> Result<Self::State, ProtocolError> {
+        let usb_io = context.protocol();
+        let descriptors =
+            descriptors::read_descriptors(usb_io).map_err(|status| ProtocolError::from(EfiError::from(status)))?;
         if descriptors.interface_descriptor.interface_sub_class == SUBCLASS_BOOT
             && let Err(status) = control_transfers::set_protocol_request(
                 usb_io,
@@ -135,198 +79,492 @@ impl DriverBinding for UsbHidDriver {
         {
             log::warn!("USB HID: failed to set report protocol: {status:x?}");
         }
-
-        let device_ptr = Box::into_raw(Box::new(UsbHidDevice {
-            hid_io: hid_io_impl::new_hid_io_protocol(),
-            usb_io: usb_io_ptr,
+        let controller = context.state_ref();
+        let state = UsbHidControllerState {
             descriptors,
-            timer_services: self.timers,
-            state: TplMutex::new(
+            services: self.services,
+            mutable: TplMutex::new(
                 self.tpl,
                 patina::uefi::boot_services::tpl::Tpl::NOTIFY,
-                crate::device::UsbHidState::default(),
+                UsbHidMutableState::default(),
             ),
-        }));
-
-        // Recovery timer for delayed re-submission on transfer errors. It runs at TPL_CALLBACK, below the
-        // typical interrupt transfer TPL.
-        let recovery_event = self.timers.on_timer_event(Tpl::Callback, move || {
-            // SAFETY: the event is closed in stop (or the error path below) before the device is freed.
-            unsafe { interrupt_transfers::recovery_timer_notify(device_ptr) };
-        });
-        let recovery_event = match recovery_event {
-            Ok(event) => event,
+        };
+        let event = self
+            .services
+            .timers
+            .on_timer_event(Tpl::Callback, move || {
+                let _ = controller.with_shared_protocol(interrupt_transfers::recovery_timer_notify);
+            })
+            .map_err(|error| ProtocolError::from(EfiError::from(error)))?;
+        state.mutable.lock().recovery_event = Some(event);
+        let protocol = match self.services.protocols.install_protocol_owned(
+            Some(context.controller()),
+            Box::new(UsbHidDevice { hid_io: hid_io_impl::new_hid_io_protocol(), controller_ref: controller }),
+        ) {
+            Ok(protocol) => protocol,
             Err(error) => {
-                log::error!("USB HID: failed to create recovery event: {error:?}");
-                // SAFETY: device_ptr was created by Box::into_raw above and has not been published.
-                drop(unsafe { Box::from_raw(device_ptr) });
-                self.close_usb_io(agent, controller);
-                return Err(event_to_protocol_error(error));
+                if let Err(cleanup_error) = state.shutdown(usb_io) {
+                    // Stop is not called after failed Start. A retained event only holds a ControllerDriver
+                    // reference to unpublished state, so it cannot access this state after rollback.
+                    log::error!("USB HID: failed to roll back controller initialization: {cleanup_error:?}");
+                }
+                return Err(error);
             }
         };
-        // SAFETY: device_ptr is valid; mutation is protected even once callbacks can access it.
-        unsafe { &*device_ptr }.state.lock().recovery_event = Some(recovery_event);
-
-        // hid_io is the first field in #[repr(C)] UsbHidDevice, so device_ptr is also the HidIo interface pointer.
-        let interface = ProtocolPtr::from_raw(device_ptr.cast()).ok_or(ProtocolError::InvalidParameter)?;
-        if let Err(error) = self.protocols.install_interface(Some(controller), hid_io::HID_IO_PROTOCOL_GUID, interface)
-        {
-            log::error!("USB HID: failed to install HidIo protocol: {error:?}");
-            let _ = self.events.close_event(recovery_event);
-            // SAFETY: device_ptr was created by Box::into_raw above and was not published.
-            drop(unsafe { Box::from_raw(device_ptr) });
-            self.close_usb_io(agent, controller);
-            return Err(error);
-        }
-
-        Ok(())
+        state.mutable.lock().protocol = Some(protocol);
+        Ok(state)
     }
 
-    /// Stops USB HID support for the controller.
-    fn stop(&self, agent: Handle, controller: Handle, _children: &[Handle]) -> Result<(), ProtocolError> {
-        log::trace!("USB HID: stop on controller {:?}", controller);
-        let hid_ptr = self.protocols.interface_on_handle(controller, hid_io::HID_IO_PROTOCOL_GUID)?;
-        let device = UsbHidDevice::from_hid_io_protocol(hid_ptr.as_raw() as *const hid_io::HidIoProtocol);
-        // SAFETY: the protocol was installed by start and points to the hid_io field of a UsbHidDevice.
-        let device_ref = unsafe { &*device };
-
-        // Shutdown async transfers first so that no further interrupt callbacks can
-        // fire and attempt to arm the recovery timer after it is closed.
-        let _ = interrupt_transfers::shutdown_async_interrupt_input_transfers(device_ref);
-
-        let recovery_event = device_ref.state.lock().recovery_event.take();
-        if let Some(event) = recovery_event {
-            let _ = self.timers.set_timer(event, TimerType::Cancel);
-            let _ = self.events.close_event(event);
-        }
-
-        if let Err(error) = self.protocols.uninstall_interface(controller, hid_io::HID_IO_PROTOCOL_GUID, hid_ptr) {
-            log::error!("USB HID: failed to uninstall HidIo: {error:?}");
-            return Err(error);
-        }
-
-        // SAFETY: device was created via Box::into_raw in start and is no longer published.
-        drop(unsafe { Box::from_raw(device) });
-
-        self.close_usb_io(agent, controller);
-        Ok(())
+    fn stop(&self, context: &StopContext<'_, Self>, state: &mut Self::State) -> Result<(), ProtocolError> {
+        // ControllerDriver excludes shared controller accesses while stopping and owns the BY_DRIVER usage.
+        state.shutdown(context.protocol())
     }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-
-    use patina::component::service::uefi_services::{
-        event::MockEventServices, protocol::MockProtocolServices, timer_event::MockTimerEventServices,
+    use alloc::rc::Rc;
+    use core::{
+        cell::{Cell, RefCell},
+        ffi::c_void,
+        ptr,
+    };
+    use patina::{
+        component::service::uefi_services::{
+            controller_driver::{ControllerDriverRef, install_controller_driver},
+            event::MockEventServices,
+            handle::Handle,
+            protocol::{MockProtocolServices, ProtocolPtr},
+            timer_event::MockTimerEventServices,
+        },
+        vendor_protocols::hid_io::{HID_IO_PROTOCOL_GUID, HidIoProtocol},
     };
 
-    // Interface class returned by the stub get_interface_descriptor; 0 means "fail the call".
-    static INTERFACE_CLASS: AtomicU8 = AtomicU8::new(0);
-
-    extern "efiapi" fn stub_get_interface_descriptor(
-        _this: *mut usb_io::Protocol,
-        descriptor: *mut usb_io::InterfaceDescriptor,
-    ) -> efi::Status {
-        match INTERFACE_CLASS.load(Ordering::SeqCst) {
-            0 => efi::Status::DEVICE_ERROR,
-            class => {
-                // SAFETY: descriptor is a valid pointer supplied by the caller.
-                unsafe { (*descriptor).interface_class = class };
-                efi::Status::SUCCESS
-            }
-        }
-    }
-
-    fn leaked_usb_io() -> ProtocolPtr {
-        let mut usb_io = crate::test_stubs::usb_io_stub();
-        usb_io.get_interface_descriptor = stub_get_interface_descriptor;
-        ProtocolPtr::from_raw(Box::into_raw(Box::new(usb_io)).cast()).unwrap()
-    }
+    type Binding = efi::protocols::driver_binding::Protocol;
+    const CONFIG: [u8; 34] = [
+        9, 2, 34, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 0, 0, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 1, 0, 7, 5, 0x81, 3,
+        1, 0, 10,
+    ];
 
     fn handle(value: usize) -> Handle {
         Handle::from_raw(value as efi::Handle).unwrap()
     }
 
-    fn driver(protocols: MockProtocolServices) -> UsbHidDriver {
-        UsbHidDriver::new(
-            Service::mock(Box::new(protocols)),
-            Service::mock(Box::new(MockEventServices::new())),
-            Service::mock(Box::new(MockTimerEventServices::new())),
-            crate::test_stubs::mock_tpl_services(),
-        )
+    #[repr(C)]
+    struct Usb {
+        protocol: usb_io::Protocol,
+        class: Cell<u8>,
+        fail_cancel: Cell<bool>,
+        cancellations: Cell<usize>,
+        stop_on_control: Cell<*mut Binding>,
+        callback: Cell<Option<usb_io::AsyncUsbTransferCallback>>,
+        interrupt_context: Cell<*mut c_void>,
+        cancellation_callback_status: Cell<Option<efi::Status>>,
     }
 
-    fn protocols_with_usb_io(close_count: &'static AtomicUsize) -> MockProtocolServices {
+    impl Usb {
+        fn new() -> Self {
+            extern "efiapi" fn interface(
+                this: *mut usb_io::Protocol,
+                output: *mut usb_io::InterfaceDescriptor,
+            ) -> efi::Status {
+                // SAFETY: the test installs Usb.protocol and the caller provides an output descriptor.
+                let usb = unsafe { &*this.cast::<Usb>() };
+                // SAFETY: output is a valid descriptor buffer supplied by the driver.
+                unsafe {
+                    *output = usb_io::InterfaceDescriptor {
+                        length: 9,
+                        num_endpoints: 1,
+                        interface_class: usb.class.get(),
+                        ..empty_usb_interface_descriptor()
+                    };
+                }
+                efi::Status::SUCCESS
+            }
+            extern "efiapi" fn endpoint(
+                _: *mut usb_io::Protocol,
+                _: u8,
+                output: *mut usb_io::EndpointDescriptor,
+            ) -> efi::Status {
+                // SAFETY: output is a valid descriptor buffer supplied by the driver.
+                unsafe {
+                    *output = usb_io::EndpointDescriptor {
+                        length: 7,
+                        endpoint_address: 0x81,
+                        attributes: 3,
+                        max_packet_size: 1,
+                        interval: 10,
+                        ..empty_usb_endpoint_descriptor()
+                    };
+                }
+                efi::Status::SUCCESS
+            }
+            extern "efiapi" fn config(_: *mut usb_io::Protocol, output: *mut usb_io::ConfigDescriptor) -> efi::Status {
+                // SAFETY: output is a valid descriptor buffer supplied by the driver.
+                unsafe {
+                    *output = usb_io::ConfigDescriptor {
+                        length: 9,
+                        total_length: 34,
+                        configuration_value: 1,
+                        ..empty_usb_config_descriptor()
+                    };
+                }
+                efi::Status::SUCCESS
+            }
+            extern "efiapi" fn control(
+                this: *mut usb_io::Protocol,
+                request: *mut usb_io::DeviceRequest,
+                _: usb_io::DataDirection,
+                _: u32,
+                data: *mut c_void,
+                length: usize,
+                _: *mut u32,
+            ) -> efi::Status {
+                // SAFETY: this points to Usb.protocol, and request is the driver's live request buffer.
+                let usb = unsafe { &*this.cast::<Usb>() };
+                if !usb.stop_on_control.get().is_null() {
+                    let binding = usb.stop_on_control.get();
+                    assert_eq!(
+                        // SAFETY: the installed binding remains alive for the entire test.
+                        unsafe { ((*binding).stop)(binding, handle(2).as_raw(), 0, ptr::null_mut()) },
+                        efi::Status::ACCESS_DENIED
+                    );
+                }
+                // SAFETY: request and data are the live buffers supplied by the control-transfer caller.
+                unsafe {
+                    if (*request).value >> 8 == 2 {
+                        assert_eq!(length, CONFIG.len());
+                        ptr::copy_nonoverlapping(CONFIG.as_ptr(), data.cast(), length);
+                    } else if length != 0 {
+                        ptr::write_bytes(data, 0x2a, length);
+                    }
+                }
+                efi::Status::SUCCESS
+            }
+            extern "efiapi" fn transfer(
+                this: *mut usb_io::Protocol,
+                _: u8,
+                new: efi::Boolean,
+                _: usize,
+                _: usize,
+                callback: Option<usb_io::AsyncUsbTransferCallback>,
+                context: *mut c_void,
+            ) -> efi::Status {
+                // SAFETY: the test installs Usb.protocol as the managed USB IO interface.
+                let usb = unsafe { &*this.cast::<Usb>() };
+                if bool::from(new) {
+                    usb.callback.set(callback);
+                    usb.interrupt_context.set(context);
+                    let mut report = [0x2au8];
+                    assert_eq!(
+                        // SAFETY: submission supplies a valid callback and context; report is valid during the call.
+                        unsafe { callback.unwrap()(report.as_mut_ptr().cast(), 1, context, usb_io::NOERROR) },
+                        efi::Status::SUCCESS
+                    );
+                    efi::Status::SUCCESS
+                } else {
+                    usb.cancellations.set(usb.cancellations.get() + 1);
+                    if let Some(callback) = usb.callback.get() {
+                        // SAFETY: the driver retains its registered callback context throughout cancellation.
+                        let status =
+                            unsafe { callback(ptr::null_mut(), 0, usb.interrupt_context.get(), usb_io::NOERROR) };
+                        usb.cancellation_callback_status.set(Some(status));
+                    }
+                    if usb.fail_cancel.replace(false) { efi::Status::DEVICE_ERROR } else { efi::Status::SUCCESS }
+                }
+            }
+            let mut protocol = crate::test_stubs::usb_io_stub();
+            protocol.get_interface_descriptor = interface;
+            protocol.get_endpoint_descriptor = endpoint;
+            protocol.get_config_descriptor = config;
+            protocol.control_transfer = control;
+            protocol.async_interrupt_transfer = transfer;
+            Self {
+                protocol,
+                class: Cell::new(CLASS_HID),
+                fail_cancel: Cell::new(false),
+                cancellations: Cell::new(0),
+                stop_on_control: Cell::new(ptr::null_mut()),
+                callback: Cell::new(None),
+                interrupt_context: Cell::new(ptr::null_mut()),
+                cancellation_callback_status: Cell::new(None),
+            }
+        }
+    }
+
+    struct Harness {
+        driver: ControllerDriverRef<UsbHidDriver>,
+        binding: Rc<Cell<*mut Binding>>,
+        hid: Rc<Cell<*const HidIoProtocol>>,
+        closes: Rc<Cell<usize>>,
+    }
+
+    impl Harness {
+        fn supported(&self) -> efi::Status {
+            let binding = self.binding.get();
+            // SAFETY: binding is installed by ControllerDriver and remains valid throughout the test.
+            unsafe { ((*binding).supported)(binding, handle(2).as_raw(), ptr::null_mut()) }
+        }
+        fn start(&self) -> efi::Status {
+            let binding = self.binding.get();
+            // SAFETY: binding is installed by ControllerDriver and remains valid throughout the test.
+            unsafe { ((*binding).start)(binding, handle(2).as_raw(), ptr::null_mut()) }
+        }
+        fn stop(&self) -> efi::Status {
+            let binding = self.binding.get();
+            // SAFETY: binding is installed by ControllerDriver and remains valid throughout the test.
+            unsafe { ((*binding).stop)(binding, handle(2).as_raw(), 0, ptr::null_mut()) }
+        }
+    }
+
+    fn install(
+        usb: &Usb,
+        configure: impl FnOnce(&mut MockProtocolServices, &mut MockEventServices, &mut MockTimerEventServices),
+    ) -> Harness {
+        let binding = Rc::new(Cell::new(ptr::null_mut()));
+        let hid = Rc::new(Cell::new(ptr::null()));
+        let closes = Rc::new(Cell::new(0));
         let mut protocols = MockProtocolServices::new();
-        protocols.expect_open_interface().returning(|controller, guid, agent, attributes| {
+        let mut events = MockEventServices::new();
+        let mut timers = MockTimerEventServices::new();
+        let observed = binding.clone();
+        protocols.expect_register_agent().returning(|| Ok(handle(1)));
+        protocols.expect_image_handle().returning(|| handle(3));
+        protocols
+            .expect_install_interface()
+            .withf(|_, guid, _| *guid == efi::protocols::driver_binding::PROTOCOL_GUID)
+            .returning_st(move |handle, _, interface| {
+                observed.set(interface.as_raw().cast());
+                Ok(handle.unwrap())
+            });
+        configure(&mut protocols, &mut events, &mut timers);
+        let observed = hid.clone();
+        protocols.expect_install_interface().withf(|_, guid, _| *guid == HID_IO_PROTOCOL_GUID).returning_st(
+            move |handle, _, interface| {
+                observed.set(interface.as_raw().cast());
+                Ok(handle.unwrap())
+            },
+        );
+        let usb = &usb.protocol as *const usb_io::Protocol;
+        protocols.expect_open_interface().returning_st(move |_, guid, _, _| {
             assert_eq!(guid, usb_io::PROTOCOL_GUID);
-            assert_eq!(agent, handle(0x1));
-            assert_eq!(attributes, OpenAttributes::ByDriver { controller: Some(controller) });
-            Ok(leaked_usb_io())
+            Ok(ProtocolPtr::from_raw(usb.cast_mut().cast()).unwrap())
         });
-        protocols.expect_close_interface().returning(move |controller, guid, agent, by_controller| {
-            assert_eq!(guid, usb_io::PROTOCOL_GUID);
-            assert_eq!(agent, handle(0x1));
-            assert_eq!(by_controller, Some(controller));
-            close_count.fetch_add(1, Ordering::SeqCst);
+        let observed = closes.clone();
+        protocols.expect_close_interface().returning_st(move |_, _, _, _| {
+            observed.set(observed.get() + 1);
             Ok(())
         });
-        protocols
-    }
-
-    // Serializes tests that depend on INTERFACE_CLASS.
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn supported_returns_error_when_no_usb_io() {
-        let mut protocols = MockProtocolServices::new();
-        protocols.expect_open_interface().returning(|_, _, _, _| Err(ProtocolError::NotFound));
-        assert_eq!(driver(protocols).supported(handle(0x1), handle(0x2), None), Err(ProtocolError::NotFound));
-    }
-
-    #[test]
-    fn supported_accepts_hid_and_rejects_non_hid() {
-        let _lock = LOCK.lock().unwrap();
-        static CLOSES: AtomicUsize = AtomicUsize::new(0);
-        let driver = driver(protocols_with_usb_io(&CLOSES));
-
-        INTERFACE_CLASS.store(CLASS_HID, Ordering::SeqCst);
-        assert_eq!(driver.supported(handle(0x1), handle(0x2), None), Ok(()));
-
-        INTERFACE_CLASS.store(CLASS_HID + 1, Ordering::SeqCst);
-        assert_eq!(driver.supported(handle(0x1), handle(0x2), None), Err(ProtocolError::NotFound));
-
-        INTERFACE_CLASS.store(0, Ordering::SeqCst);
-        assert_eq!(driver.supported(handle(0x1), handle(0x2), None), Err(ProtocolError::NotFound));
-
-        // Every supported() probe must release its BY_DRIVER open.
-        assert_eq!(CLOSES.load(Ordering::SeqCst), 3);
+        protocols.expect_uninstall_interface().returning(|_, _, _| Ok(()));
+        events.expect_close_event().returning(|_| Ok(()));
+        timers.expect_create_timer_event().returning(|_, _| {
+            Ok(patina::component::service::uefi_services::event::Event::from_raw(0x42usize as *mut c_void).unwrap())
+        });
+        timers.expect_set_timer().returning(|_, _| Ok(()));
+        let protocols: Service<dyn ProtocolServices> = Service::mock(Box::new(protocols));
+        let tpl = crate::test_stubs::mock_tpl_services();
+        let driver = install_controller_driver(
+            protocols,
+            tpl,
+            UsbHidDriver::new(protocols, Service::mock(Box::new(events)), Service::mock(Box::new(timers)), tpl),
+        )
+        .unwrap();
+        Harness { driver, binding, hid, closes }
     }
 
     #[test]
-    fn start_propagates_open_failure() {
-        let mut protocols = MockProtocolServices::new();
-        protocols.expect_open_interface().returning(|_, _, _, _| Err(ProtocolError::AccessDenied));
-        assert_eq!(driver(protocols).start(handle(0x1), handle(0x2), None), Err(ProtocolError::AccessDenied));
+    fn supported_and_start_use_sdk_protocol_ownership() {
+        let usb = Usb::new();
+        let harness = install(&usb, |_, _, _| {});
+        assert_eq!(harness.supported(), efi::Status::SUCCESS);
+        usb.class.set(0);
+        assert_eq!(harness.supported(), efi::Status::NOT_FOUND);
+        usb.class.set(CLASS_HID);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        assert_eq!(harness.driver.controllers(), alloc::vec![handle(2)]);
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+        assert!(harness.driver.controllers().is_empty());
+        assert_eq!(harness.closes.get(), 3);
     }
 
     #[test]
-    fn start_closes_usb_io_when_descriptor_read_fails() {
-        let _lock = LOCK.lock().unwrap();
-        static CLOSES: AtomicUsize = AtomicUsize::new(0);
-        INTERFACE_CLASS.store(0, Ordering::SeqCst);
-
-        let result = driver(protocols_with_usb_io(&CLOSES)).start(handle(0x1), handle(0x2), None);
-        assert!(result.is_err());
-        assert_eq!(CLOSES.load(Ordering::SeqCst), 1);
+    fn protocol_calls_and_report_callbacks_hold_shared_controller_access() {
+        extern "efiapi" fn report(_: u16, _: *mut c_void, context: *mut c_void) {
+            // SAFETY: the test passes its live installed binding as the observer context.
+            let binding = context.cast::<Binding>();
+            assert_eq!(
+                // SAFETY: the binding remains valid while the report is delivered synchronously.
+                unsafe { ((*binding).stop)(binding, handle(2).as_raw(), 0, ptr::null_mut()) },
+                efi::Status::ACCESS_DENIED
+            );
+        }
+        let usb = Usb::new();
+        let harness = install(&usb, |_, _, _| {});
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        let hid = harness.hid.get();
+        // SAFETY: the installed HidIo and observer binding are alive until the final Stop.
+        let status = unsafe { ((*hid).register_report_callback)(hid, Some(report), harness.binding.get().cast()) };
+        assert_eq!(status, efi::Status::SUCCESS);
+        usb.stop_on_control.set(harness.binding.get());
+        let mut buffer = [0u8];
+        // SAFETY: the installed HidIo and one-byte output buffer are valid.
+        let status = unsafe {
+            ((*hid).get_report)(
+                hid,
+                0,
+                patina::vendor_protocols::hid_io::HidReportType::InputReport,
+                1,
+                buffer.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!(status, efi::Status::SUCCESS);
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
     }
 
     #[test]
-    fn stop_propagates_missing_hid_io() {
-        let mut protocols = MockProtocolServices::new();
-        protocols.expect_interface_on_handle().returning(|_, _| Err(ProtocolError::NotFound));
-        assert_eq!(driver(protocols).stop(handle(0x1), handle(0x2), &[]), Err(ProtocolError::NotFound));
+    fn cancellation_and_uninstall_failures_retain_sdk_state_for_retry() {
+        extern "efiapi" fn report(_: u16, _: *mut c_void, _: *mut c_void) {}
+        for cancellation in [true, false] {
+            let usb = Usb::new();
+            let attempts = Rc::new(Cell::new(0));
+            let observed = attempts.clone();
+            let harness = install(&usb, |protocols, _, _| {
+                if !cancellation {
+                    protocols.expect_uninstall_interface().times(1).returning_st(move |_, _, _| {
+                        observed.set(observed.get() + 1);
+                        Err(ProtocolError::AccessDenied)
+                    });
+                }
+            });
+            assert_eq!(harness.start(), efi::Status::SUCCESS);
+            let hid = harness.hid.get();
+            assert_eq!(
+                // SAFETY: the interface is installed and this callback does not access its context.
+                unsafe { ((*hid).register_report_callback)(hid, Some(report), ptr::null_mut()) },
+                efi::Status::SUCCESS
+            );
+            usb.fail_cancel.set(cancellation);
+            assert!(harness.stop().is_error());
+            assert_eq!(harness.driver.controllers(), alloc::vec![handle(2)]);
+            assert_eq!(harness.closes.get(), 0);
+            assert_eq!(harness.stop(), efi::Status::SUCCESS);
+            assert!(harness.driver.controllers().is_empty());
+            assert_eq!(usb.cancellations.get(), if cancellation { 2 } else { 1 });
+            assert_eq!(attempts.get(), usize::from(!cancellation));
+        }
+    }
+
+    #[test]
+    fn failed_start_callbacks_do_not_access_released_controller_state() {
+        let usb = Usb::new();
+        let callback = Rc::new(RefCell::new(None));
+        let observed = callback.clone();
+        let harness = install(&usb, |protocols, events, timers| {
+            protocols
+                .expect_install_interface()
+                .withf(|_, guid, _| *guid == HID_IO_PROTOCOL_GUID)
+                .returning(|_, _, _| Err(ProtocolError::OutOfResources));
+            events
+                .expect_close_event()
+                .times(1)
+                .returning(|_| Err(patina::component::service::uefi_services::event::EventError::InvalidParameter));
+            timers.expect_create_timer_event().returning_st(move |_, notify| {
+                *observed.borrow_mut() = Some(notify);
+                Ok(patina::component::service::uefi_services::event::Event::from_raw(0x42usize as *mut c_void).unwrap())
+            });
+        });
+        assert_eq!(harness.start(), efi::Status::OUT_OF_RESOURCES);
+        assert!(harness.driver.controllers().is_empty());
+        assert_eq!(harness.closes.get(), 1);
+        callback.borrow_mut().as_mut().unwrap()(
+            patina::component::service::uefi_services::event::Event::from_raw(0x42usize as *mut c_void).unwrap(),
+        );
+        assert_eq!(usb.cancellations.get(), 0);
+    }
+
+    #[test]
+    fn failed_protocol_install_closes_recovery_event_before_releasing_usb_usage() {
+        let usb = Usb::new();
+        let event_closed = Rc::new(Cell::new(false));
+        let closed = event_closed.clone();
+        let observed = event_closed.clone();
+        let harness = install(&usb, |protocols, events, _| {
+            protocols
+                .expect_install_interface()
+                .withf(|_, guid, _| *guid == HID_IO_PROTOCOL_GUID)
+                .times(1)
+                .returning(|_, _, _| Err(ProtocolError::OutOfResources));
+            events.expect_close_event().times(1).returning_st(move |_| {
+                assert!(!closed.replace(true));
+                Ok(())
+            });
+            protocols.expect_close_interface().times(1).returning_st(move |_, _, _, _| {
+                assert!(observed.get());
+                Ok(())
+            });
+        });
+        assert_eq!(harness.start(), efi::Status::OUT_OF_RESOURCES);
+        assert!(event_closed.get());
+        assert!(harness.driver.controllers().is_empty());
+        assert_eq!(usb.cancellations.get(), 0);
+    }
+
+    #[test]
+    fn event_close_failure_retains_owned_protocol_and_usage_for_stop_retry() {
+        let usb = Usb::new();
+        let harness = install(&usb, |_, events, _| {
+            events
+                .expect_close_event()
+                .times(1)
+                .returning(|_| Err(patina::component::service::uefi_services::event::EventError::InvalidParameter));
+        });
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        assert_eq!(harness.stop(), efi::Status::INVALID_PARAMETER);
+        assert_eq!(harness.closes.get(), 0);
+        harness
+            .driver
+            .with_shared_state(handle(2), |state| {
+                assert!(state.mutable.lock().protocol.is_some());
+                assert!(state.mutable.lock().recovery_event.is_some());
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+        assert_eq!(harness.closes.get(), 1);
+    }
+
+    #[test]
+    fn cancellation_callbacks_resolve_sdk_state_before_accessing_owned_context() {
+        extern "efiapi" fn report(_: u16, _: *mut c_void, _: *mut c_void) {}
+        let usb = Usb::new();
+        let harness = install(&usb, |_, _, _| {});
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        let hid = harness.hid.get();
+        // SAFETY: HidIo is installed and the no-op observer does not use its context.
+        let status = unsafe { ((*hid).register_report_callback)(hid, Some(report), ptr::null_mut()) };
+        assert_eq!(status, efi::Status::SUCCESS);
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+        assert!(usb.cancellation_callback_status.get().unwrap().is_error());
+    }
+
+    #[test]
+    fn submission_without_an_installed_interface_does_not_start_a_transfer() {
+        let usb = Usb::new();
+        let harness = install(&usb, |_, _, _| {});
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        harness
+            .driver
+            .with_shared_controller(handle(2), |state, usb_io| {
+                let protocol = state.mutable.lock().protocol.take();
+                assert_eq!(
+                    interrupt_transfers::initiate_async_interrupt_input_transfers(state, usb_io),
+                    Err(efi::Status::NOT_STARTED)
+                );
+                assert!(!state.mutable.lock().transfer_active);
+                assert!(usb.callback.get().is_none());
+                state.mutable.lock().protocol = protocol;
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
     }
 }

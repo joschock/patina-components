@@ -47,34 +47,37 @@ unsafe extern "efiapi" fn hid_get_report_descriptor(
 
     // SAFETY: this points to the hid_io field of a valid UsbHidDevice.
     let device = unsafe { &*UsbHidDevice::from_hid_io_protocol(this) };
+    device
+        .with_controller(|device, _| {
+            if device.descriptors.report_descriptor.is_empty() {
+                return efi::Status::NOT_FOUND;
+            }
 
-    if device.descriptors.report_descriptor.is_empty() {
-        return efi::Status::NOT_FOUND;
-    }
+            // SAFETY: report_descriptor_size is checked non-null above.
+            let requested_size = unsafe { *report_descriptor_size };
+            if requested_size < device.descriptors.report_descriptor.len() {
+                // SAFETY: report_descriptor_size is checked non-null above.
+                unsafe { *report_descriptor_size = device.descriptors.report_descriptor.len() };
+                return efi::Status::BUFFER_TOO_SMALL;
+            }
 
-    // SAFETY: report_descriptor_size is checked non-null above.
-    let requested_size = unsafe { *report_descriptor_size };
-    if requested_size < device.descriptors.report_descriptor.len() {
-        // SAFETY: report_descriptor_size is checked non-null above.
-        unsafe { *report_descriptor_size = device.descriptors.report_descriptor.len() };
-        return efi::Status::BUFFER_TOO_SMALL;
-    }
+            if report_descriptor_buffer.is_null() {
+                return efi::Status::INVALID_PARAMETER;
+            }
 
-    if report_descriptor_buffer.is_null() {
-        return efi::Status::INVALID_PARAMETER;
-    }
+            // SAFETY: Both pointers are valid for report_descriptor.len() bytes.
+            unsafe {
+                *report_descriptor_size = device.descriptors.report_descriptor.len();
+                core::ptr::copy_nonoverlapping(
+                    device.descriptors.report_descriptor.as_ptr(),
+                    report_descriptor_buffer as *mut u8,
+                    device.descriptors.report_descriptor.len(),
+                );
+            }
 
-    // SAFETY: Both pointers are valid for report_descriptor.len() bytes.
-    unsafe {
-        *report_descriptor_size = device.descriptors.report_descriptor.len();
-        core::ptr::copy_nonoverlapping(
-            device.descriptors.report_descriptor.as_ptr(),
-            report_descriptor_buffer as *mut u8,
-            device.descriptors.report_descriptor.len(),
-        );
-    }
-
-    efi::Status::SUCCESS
+            efi::Status::SUCCESS
+        })
+        .unwrap_or_else(|status| status)
 }
 
 /// Retrieves a single report from the device via USB GET_REPORT request.
@@ -102,20 +105,21 @@ unsafe extern "efiapi" fn hid_get_report(
 
     // SAFETY: this points to the hid_io field of a valid UsbHidDevice.
     let device = unsafe { &*UsbHidDevice::from_hid_io_protocol(this) };
-    // SAFETY: usb_io is valid for the device's lifetime.
-    let usb_io = unsafe { &*device.usb_io };
-
-    match control_transfers::usb_get_report_request(
-        usb_io,
-        device.descriptors.interface_descriptor.interface_number,
-        report_id,
-        report_type as u8,
-        report_buffer_size as u16,
-        report_buffer as *mut u8,
-    ) {
-        Ok(()) => efi::Status::SUCCESS,
-        Err(status) => status,
-    }
+    device
+        .with_controller(|device, usb_io| {
+            match control_transfers::usb_get_report_request(
+                usb_io,
+                device.descriptors.interface_descriptor.interface_number,
+                report_id,
+                report_type as u8,
+                report_buffer_size as u16,
+                report_buffer as *mut u8,
+            ) {
+                Ok(()) => efi::Status::SUCCESS,
+                Err(status) => status,
+            }
+        })
+        .unwrap_or_else(|status| status)
 }
 
 /// Sends a single report to the device via USB SET_REPORT request.
@@ -143,20 +147,21 @@ unsafe extern "efiapi" fn hid_set_report(
 
     // SAFETY: this points to the hid_io field of a valid UsbHidDevice.
     let device = unsafe { &*UsbHidDevice::from_hid_io_protocol(this) };
-    // SAFETY: usb_io is valid for the device's lifetime.
-    let usb_io = unsafe { &*device.usb_io };
-
-    match control_transfers::usb_set_report_request(
-        usb_io,
-        device.descriptors.interface_descriptor.interface_number,
-        report_id,
-        report_type as u8,
-        report_buffer_size as u16,
-        report_buffer as *const u8,
-    ) {
-        Ok(()) => efi::Status::SUCCESS,
-        Err(status) => status,
-    }
+    device
+        .with_controller(|device, usb_io| {
+            match control_transfers::usb_set_report_request(
+                usb_io,
+                device.descriptors.interface_descriptor.interface_number,
+                report_id,
+                report_type as u8,
+                report_buffer_size as u16,
+                report_buffer as *const u8,
+            ) {
+                Ok(()) => efi::Status::SUCCESS,
+                Err(status) => status,
+            }
+        })
+        .unwrap_or_else(|status| status)
 }
 
 /// Registers a callback function to receive asynchronous input reports.
@@ -181,22 +186,26 @@ unsafe extern "efiapi" fn hid_register_report_callback(
 
     // SAFETY: this points to the hid_io field of a valid UsbHidDevice.
     let device = unsafe { &*UsbHidDevice::from_hid_io_protocol(this) };
-    {
-        let mut state = device.state.lock();
-        if state.report_callback.callback.is_some() {
-            return efi::Status::ALREADY_STARTED;
-        }
-        state.report_callback.callback = callback;
-        state.report_callback.context = context;
-    }
+    device
+        .with_controller(|device, usb_io| {
+            {
+                let mut state = device.mutable.lock();
+                if state.report_callback.callback.is_some() {
+                    return efi::Status::ALREADY_STARTED;
+                }
+                state.report_callback.callback = callback;
+                state.report_callback.context = context;
+            }
 
-    match interrupt_transfers::initiate_async_interrupt_input_transfers(device) {
-        Ok(()) => efi::Status::SUCCESS,
-        Err(status) => {
-            device.state.lock().report_callback = crate::device::ReportCallbackState::default();
-            status
-        }
-    }
+            match interrupt_transfers::initiate_async_interrupt_input_transfers(device, usb_io) {
+                Ok(()) => efi::Status::SUCCESS,
+                Err(status) => {
+                    device.mutable.lock().report_callback = crate::device::ReportCallbackState::default();
+                    status
+                }
+            }
+        })
+        .unwrap_or_else(|status| status)
 }
 
 /// Unregisters a previously registered callback function.
@@ -219,50 +228,46 @@ unsafe extern "efiapi" fn hid_unregister_report_callback(
 
     // SAFETY: this points to the hid_io field of a valid UsbHidDevice.
     let device = unsafe { &*UsbHidDevice::from_hid_io_protocol(this) };
-    {
-        let mut state = device.state.lock();
-        let Some(registered) = state.report_callback.callback else {
-            return efi::Status::NOT_STARTED;
-        };
-        if !core::ptr::fn_addr_eq(registered, callback) {
-            return efi::Status::NOT_STARTED;
-        }
-        state.report_callback = crate::device::ReportCallbackState::default();
-    }
+    device
+        .with_controller(|device, usb_io| {
+            {
+                let mut state = device.mutable.lock();
+                let Some(registered) = state.report_callback.callback else {
+                    return efi::Status::NOT_STARTED;
+                };
+                if !core::ptr::fn_addr_eq(registered, callback) {
+                    return efi::Status::NOT_STARTED;
+                }
+                state.unregistering = true;
+            }
 
-    match interrupt_transfers::shutdown_async_interrupt_input_transfers(device) {
-        Ok(()) => {}
-        Err(status) => {
-            log::error!("USB HID: error shutting down transfers during unregister: {status:x?}");
-        }
-    }
+            match interrupt_transfers::shutdown_async_interrupt_input_transfers(device, usb_io) {
+                Ok(()) => {}
+                Err(status) => {
+                    log::error!("USB HID: error shutting down transfers during unregister: {status:x?}");
+                    return status;
+                }
+            }
+            {
+                let mut state = device.mutable.lock();
+                state.report_callback = crate::device::ReportCallbackState::default();
+                state.unregistering = false;
+            }
 
-    efi::Status::SUCCESS
+            efi::Status::SUCCESS
+        })
+        .unwrap_or_else(|status| status)
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use alloc::{boxed::Box, vec, vec::Vec};
+    use alloc::{vec, vec::Vec};
     use core::cell::Cell;
 
     use r_efi::efi::protocols::usb_io;
 
-    use crate::{
-        device::{UsbHidDescriptors, UsbHidDevice, UsbHidState},
-        usb_hid_defs::{empty_usb_endpoint_descriptor, empty_usb_interface_descriptor},
-    };
-
-    use patina::component::service::{
-        Service,
-        uefi_services::timer_event::{MockTimerEventServices, TimerEventServices},
-    };
-
-    fn noop_timer_services() -> Service<dyn TimerEventServices> {
-        let mut mock = MockTimerEventServices::new();
-        mock.expect_set_timer().returning(|_, _| Ok(()));
-        Service::mock(Box::new(mock))
-    }
+    use crate::test_stubs::TestDevice;
 
     // ---- Mock USB IO ----
 
@@ -294,6 +299,11 @@ mod test {
         _data_length: usize,
         _status: *mut u32,
     ) -> efi::Status {
+        // SAFETY: the driver supplies a valid request and descriptor buffer for startup reads.
+        if let Some(status) = unsafe { crate::test_stubs::read_controller_descriptor(&*_request, _data, _data_length) }
+        {
+            return status;
+        }
         // SAFETY: this points to a valid MockUsbIo on the test stack.
         let mock = unsafe { MockUsbIo::from_this(this) };
         mock.control_call_count.set(mock.control_call_count.get() + 1);
@@ -315,7 +325,7 @@ mod test {
     }
 
     fn make_mock_usb_io(control_status: efi::Status, async_status: efi::Status) -> MockUsbIo {
-        let mut protocol = crate::test_stubs::usb_io_stub();
+        let mut protocol = crate::test_stubs::controller_usb_io_stub();
         protocol.control_transfer = mock_control_transfer;
         protocol.async_interrupt_transfer = mock_async_interrupt_transfer;
         MockUsbIo {
@@ -328,27 +338,8 @@ mod test {
 
     // ---- Test device builder ----
 
-    fn make_device(usb_io: &MockUsbIo, report_descriptor: Vec<u8>) -> Box<UsbHidDevice> {
-        Box::new(UsbHidDevice {
-            hid_io: new_hid_io_protocol(),
-            usb_io: &usb_io.protocol as *const usb_io::Protocol as *mut usb_io::Protocol,
-            descriptors: UsbHidDescriptors {
-                interface_descriptor: empty_usb_interface_descriptor(),
-                int_in_endpoint_descriptor: usb_io::EndpointDescriptor {
-                    endpoint_address: 0x81,
-                    interval: 10,
-                    max_packet_size: 8,
-                    ..empty_usb_endpoint_descriptor()
-                },
-                report_descriptor,
-            },
-            timer_services: noop_timer_services(),
-            state: patina::uefi::tpl_mutex::TplMutex::new(
-                crate::test_stubs::mock_tpl_services(),
-                patina::uefi::boot_services::tpl::Tpl::NOTIFY,
-                UsbHidState::default(),
-            ),
-        })
+    fn make_device(usb_io: &MockUsbIo, report_descriptor: Vec<u8>) -> TestDevice<'_> {
+        TestDevice::new(&usb_io.protocol, report_descriptor)
     }
 
     unsafe extern "efiapi" fn test_callback(
@@ -381,26 +372,24 @@ mod test {
     fn get_report_descriptor_null_size_returns_invalid_parameter() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05, 0x01]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut buffer = [0u8; 64];
         // SAFETY: device is a valid UsbHidDevice; testing null size handling.
         let status =
             unsafe { hid_get_report_descriptor(hid_io_ptr, core::ptr::null_mut(), buffer.as_mut_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::INVALID_PARAMETER);
-        core::mem::forget(device);
     }
 
     #[test]
     fn get_report_descriptor_empty_descriptor_returns_not_found() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut size = 64usize;
         let mut buffer = [0u8; 64];
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_get_report_descriptor(hid_io_ptr, &mut size, buffer.as_mut_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::NOT_FOUND);
-        core::mem::forget(device);
     }
 
     #[test]
@@ -408,14 +397,13 @@ mod test {
         let descriptor = vec![0x05, 0x01, 0x09, 0x06, 0xA1, 0x01];
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, descriptor.clone());
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut size = 2usize; // smaller than descriptor
         let mut buffer = [0u8; 2];
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_get_report_descriptor(hid_io_ptr, &mut size, buffer.as_mut_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::BUFFER_TOO_SMALL);
         assert_eq!(size, descriptor.len());
-        core::mem::forget(device);
     }
 
     #[test]
@@ -423,12 +411,11 @@ mod test {
         let descriptor = vec![0x05, 0x01];
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, descriptor);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut size = 64usize;
         // SAFETY: device is a valid UsbHidDevice; testing null buffer handling.
         let status = unsafe { hid_get_report_descriptor(hid_io_ptr, &mut size, core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::INVALID_PARAMETER);
-        core::mem::forget(device);
     }
 
     #[test]
@@ -436,7 +423,7 @@ mod test {
         let descriptor = vec![0x05, 0x01, 0x09, 0x06];
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, descriptor.clone());
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut size = 64usize;
         let mut buffer = [0u8; 64];
         // SAFETY: device is a valid UsbHidDevice; buffer is large enough.
@@ -444,7 +431,6 @@ mod test {
         assert_eq!(status, efi::Status::SUCCESS);
         assert_eq!(size, descriptor.len(), "size should be updated to actual descriptor length on success");
         assert_eq!(&buffer[..descriptor.len()], &descriptor);
-        core::mem::forget(device);
     }
 
     #[test]
@@ -452,14 +438,13 @@ mod test {
         let descriptor = vec![0xAA, 0xBB, 0xCC];
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, descriptor.clone());
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut size = descriptor.len();
         let mut buffer = vec![0u8; descriptor.len()];
         // SAFETY: device is a valid UsbHidDevice; buffer is exact size.
         let status = unsafe { hid_get_report_descriptor(hid_io_ptr, &mut size, buffer.as_mut_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::SUCCESS);
         assert_eq!(buffer, descriptor);
-        core::mem::forget(device);
     }
 
     // ---- get_report tests ----
@@ -478,31 +463,29 @@ mod test {
     fn get_report_null_buffer_returns_invalid_parameter() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         // SAFETY: device is a valid UsbHidDevice; testing null buffer.
         let status = unsafe { hid_get_report(hid_io_ptr, 0, HidReportType::InputReport, 8, core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::INVALID_PARAMETER);
-        core::mem::forget(device);
     }
 
     #[test]
     fn get_report_zero_size_returns_invalid_parameter() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut buffer = [0u8; 8];
         // SAFETY: device is a valid UsbHidDevice; testing zero size.
         let status =
             unsafe { hid_get_report(hid_io_ptr, 0, HidReportType::InputReport, 0, buffer.as_mut_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::INVALID_PARAMETER);
-        core::mem::forget(device);
     }
 
     #[test]
     fn get_report_size_exceeds_u16_max_returns_invalid_parameter() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut buffer = [0u8; 8];
         // SAFETY: device is a valid UsbHidDevice; testing oversized request.
         let status = unsafe {
@@ -515,62 +498,57 @@ mod test {
             )
         };
         assert_eq!(status, efi::Status::INVALID_PARAMETER);
-        core::mem::forget(device);
     }
 
     #[test]
     fn get_report_output_type_returns_invalid_parameter() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut buffer = [0u8; 8];
         // SAFETY: device is a valid UsbHidDevice; testing invalid report type.
         let status = unsafe {
             hid_get_report(hid_io_ptr, 0, HidReportType::OutputReport, 8, buffer.as_mut_ptr() as *mut c_void)
         };
         assert_eq!(status, efi::Status::INVALID_PARAMETER);
-        core::mem::forget(device);
     }
 
     #[test]
     fn get_report_input_type_succeeds() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut buffer = [0u8; 8];
         // SAFETY: device is a valid UsbHidDevice.
         let status =
             unsafe { hid_get_report(hid_io_ptr, 1, HidReportType::InputReport, 8, buffer.as_mut_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::SUCCESS);
         assert_eq!(mock_usb.control_call_count.get(), 1);
-        core::mem::forget(device);
     }
 
     #[test]
     fn get_report_feature_type_succeeds() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut buffer = [0u8; 8];
         // SAFETY: device is a valid UsbHidDevice.
         let status =
             unsafe { hid_get_report(hid_io_ptr, 1, HidReportType::Feature, 8, buffer.as_mut_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::SUCCESS);
         assert_eq!(mock_usb.control_call_count.get(), 1);
-        core::mem::forget(device);
     }
 
     #[test]
     fn get_report_usb_error_is_propagated() {
         let mock_usb = make_mock_usb_io(efi::Status::DEVICE_ERROR, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let mut buffer = [0u8; 8];
         // SAFETY: device is a valid UsbHidDevice.
         let status =
             unsafe { hid_get_report(hid_io_ptr, 0, HidReportType::InputReport, 8, buffer.as_mut_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::DEVICE_ERROR);
-        core::mem::forget(device);
     }
 
     // ---- set_report tests ----
@@ -589,31 +567,29 @@ mod test {
     fn set_report_null_buffer_returns_invalid_parameter() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         // SAFETY: device is a valid UsbHidDevice; testing null buffer.
         let status = unsafe { hid_set_report(hid_io_ptr, 0, HidReportType::OutputReport, 8, core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::INVALID_PARAMETER);
-        core::mem::forget(device);
     }
 
     #[test]
     fn set_report_zero_size_returns_invalid_parameter() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let buffer = [0x01u8; 8];
         // SAFETY: device is a valid UsbHidDevice; testing zero size.
         let status =
             unsafe { hid_set_report(hid_io_ptr, 0, HidReportType::OutputReport, 0, buffer.as_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::INVALID_PARAMETER);
-        core::mem::forget(device);
     }
 
     #[test]
     fn set_report_size_exceeds_u16_max_returns_invalid_parameter() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let buffer = [0x01u8; 8];
         // SAFETY: device is a valid UsbHidDevice; testing oversized request.
         let status = unsafe {
@@ -626,61 +602,56 @@ mod test {
             )
         };
         assert_eq!(status, efi::Status::INVALID_PARAMETER);
-        core::mem::forget(device);
     }
 
     #[test]
     fn set_report_input_type_returns_invalid_parameter() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let buffer = [0x01u8; 8];
         // SAFETY: device is a valid UsbHidDevice; testing invalid report type.
         let status =
             unsafe { hid_set_report(hid_io_ptr, 0, HidReportType::InputReport, 8, buffer.as_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::INVALID_PARAMETER);
-        core::mem::forget(device);
     }
 
     #[test]
     fn set_report_output_type_succeeds() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let buffer = [0x01u8; 8];
         // SAFETY: device is a valid UsbHidDevice.
         let status =
             unsafe { hid_set_report(hid_io_ptr, 1, HidReportType::OutputReport, 8, buffer.as_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::SUCCESS);
         assert_eq!(mock_usb.control_call_count.get(), 1);
-        core::mem::forget(device);
     }
 
     #[test]
     fn set_report_feature_type_succeeds() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let buffer = [0x01u8; 8];
         // SAFETY: device is a valid UsbHidDevice.
         let status =
             unsafe { hid_set_report(hid_io_ptr, 1, HidReportType::Feature, 8, buffer.as_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::SUCCESS);
         assert_eq!(mock_usb.control_call_count.get(), 1);
-        core::mem::forget(device);
     }
 
     #[test]
     fn set_report_usb_error_is_propagated() {
         let mock_usb = make_mock_usb_io(efi::Status::DEVICE_ERROR, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         let buffer = [0x01u8; 8];
         // SAFETY: device is a valid UsbHidDevice.
         let status =
             unsafe { hid_set_report(hid_io_ptr, 0, HidReportType::OutputReport, 8, buffer.as_ptr() as *mut c_void) };
         assert_eq!(status, efi::Status::DEVICE_ERROR);
-        core::mem::forget(device);
     }
 
     // ---- register_report_callback tests ----
@@ -697,19 +668,18 @@ mod test {
     fn register_callback_succeeds() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_register_report_callback(hid_io_ptr, Some(test_callback), core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::SUCCESS);
-        assert!(device.state.lock().report_callback.callback.is_some());
-        core::mem::forget(device);
+        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_some()));
     }
 
     #[test]
     fn register_callback_already_started() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         // Register first callback.
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_register_report_callback(hid_io_ptr, Some(test_callback), core::ptr::null_mut()) };
@@ -718,19 +688,17 @@ mod test {
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_register_report_callback(hid_io_ptr, Some(test_callback), core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::ALREADY_STARTED);
-        core::mem::forget(device);
     }
 
     #[test]
     fn register_callback_clears_callback_on_transfer_failure() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::DEVICE_ERROR);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_register_report_callback(hid_io_ptr, Some(test_callback), core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::DEVICE_ERROR);
-        assert!(device.state.lock().report_callback.callback.is_none());
-        core::mem::forget(device);
+        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_none()));
     }
 
     // ---- unregister_report_callback tests ----
@@ -746,18 +714,17 @@ mod test {
     fn unregister_callback_not_started() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         // SAFETY: device is a valid UsbHidDevice; no callback registered.
         let status = unsafe { hid_unregister_report_callback(hid_io_ptr, Some(test_callback)) };
         assert_eq!(status, efi::Status::NOT_STARTED);
-        core::mem::forget(device);
     }
 
     #[test]
     fn unregister_callback_wrong_callback_returns_not_started() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         // Register one callback, then try to unregister a different one.
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_register_report_callback(hid_io_ptr, Some(test_callback), core::ptr::null_mut()) };
@@ -765,22 +732,20 @@ mod test {
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_unregister_report_callback(hid_io_ptr, Some(other_callback)) };
         assert_eq!(status, efi::Status::NOT_STARTED);
-        assert!(device.state.lock().report_callback.callback.is_some());
-        core::mem::forget(device);
+        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_some()));
     }
 
     #[test]
     fn unregister_callback_succeeds() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = &device.hid_io as *const HidIoProtocol;
+        let hid_io_ptr = device.hid_io();
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_register_report_callback(hid_io_ptr, Some(test_callback), core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::SUCCESS);
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_unregister_report_callback(hid_io_ptr, Some(test_callback)) };
         assert_eq!(status, efi::Status::SUCCESS);
-        assert!(device.state.lock().report_callback.callback.is_none());
-        core::mem::forget(device);
+        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_none()));
     }
 }
