@@ -9,6 +9,7 @@
 use alloc::vec;
 use core::{ffi::c_void, mem::size_of};
 
+use patina::error::EfiError;
 use r_efi::{efi, efi::protocols::usb_io};
 
 use crate::{control_transfers, device::UsbHidDescriptors, usb_hid_defs::*};
@@ -46,14 +47,14 @@ impl HidDescriptor {
 /// Returns a [`UsbHidDescriptors`] containing the interface, interrupt-in
 /// endpoint, and report descriptors. Returns an error if the interrupt-in
 /// endpoint is not found.
-pub fn read_descriptors(usb_io_protocol: &usb_io::Protocol) -> Result<UsbHidDescriptors, efi::Status> {
+pub fn read_descriptors(usb_io_protocol: &usb_io::Protocol) -> Result<UsbHidDescriptors, EfiError> {
     let usb_io_ptr = usb_io_protocol as *const usb_io::Protocol as *mut usb_io::Protocol;
 
     let mut interface_descriptor = empty_usb_interface_descriptor();
     // SAFETY: usb_io and interface_descriptor are valid.
     let status = unsafe { (usb_io_protocol.get_interface_descriptor)(usb_io_ptr, &mut interface_descriptor) };
     if status != efi::Status::SUCCESS {
-        return Err(status);
+        return Err(status.into());
     }
 
     let interface_class = interface_descriptor.interface_class;
@@ -72,7 +73,7 @@ pub fn read_descriptors(usb_io_protocol: &usb_io::Protocol) -> Result<UsbHidDesc
         // SAFETY: usb_io and endpoint descriptor are valid.
         let status = unsafe { (usb_io_protocol.get_endpoint_descriptor)(usb_io_ptr, index, &mut endpoint) };
         if status != efi::Status::SUCCESS {
-            return Err(status);
+            return Err(status.into());
         }
 
         if (endpoint.attributes & USB_ENDPOINT_XFER_TYPE_MASK) == USB_ENDPOINT_INTERRUPT
@@ -85,7 +86,7 @@ pub fn read_descriptors(usb_io_protocol: &usb_io::Protocol) -> Result<UsbHidDesc
 
     // Interrupt-in endpoint must be found.
     if int_in_endpoint_descriptor.length == 0 {
-        return Err(efi::Status::DEVICE_ERROR);
+        return Err(EfiError::DeviceError);
     }
 
     let hid_descriptor = get_full_hid_descriptor(usb_io_protocol, &interface_descriptor)?;
@@ -100,11 +101,11 @@ fn read_report_descriptor(
     usb_io_protocol: &usb_io::Protocol,
     interface_descriptor: &usb_io::InterfaceDescriptor,
     hid_descriptor: &HidDescriptor,
-) -> Result<alloc::vec::Vec<u8>, efi::Status> {
+) -> Result<alloc::vec::Vec<u8>, EfiError> {
     let report_entry = hid_descriptor.class_descriptors().iter().find(|d| d.descriptor_type == USB_DESC_TYPE_REPORT);
     let descriptor_length = match report_entry {
         Some(entry) => entry.descriptor_length as usize,
-        None => return Err(efi::Status::NOT_FOUND),
+        None => return Err(EfiError::NotFound),
     };
 
     let mut buffer = vec![0u8; descriptor_length];
@@ -124,7 +125,7 @@ fn read_report_descriptor(
 fn get_full_hid_descriptor(
     usb_io_protocol: &usb_io::Protocol,
     interface_descriptor: &usb_io::InterfaceDescriptor,
-) -> Result<HidDescriptor, efi::Status> {
+) -> Result<HidDescriptor, EfiError> {
     let mut config_desc = empty_usb_config_descriptor();
     // SAFETY: usb_io and config_desc are valid.
     let status = unsafe {
@@ -134,7 +135,7 @@ fn get_full_hid_descriptor(
         )
     };
     if status != efi::Status::SUCCESS {
-        return Err(status);
+        return Err(status.into());
     }
 
     let total_length = config_desc.total_length as usize;
@@ -164,7 +165,7 @@ fn get_full_hid_descriptor(
         )
     };
     if status != efi::Status::SUCCESS {
-        return Err(status);
+        return Err(status.into());
     }
 
     find_hid_descriptor_in_config(&buffer, interface_descriptor)
@@ -175,7 +176,7 @@ fn get_full_hid_descriptor(
 fn find_hid_descriptor_in_config(
     buffer: &[u8],
     interface_descriptor: &usb_io::InterfaceDescriptor,
-) -> Result<HidDescriptor, efi::Status> {
+) -> Result<HidDescriptor, EfiError> {
     let mut cursor: usize = 0;
 
     while cursor + size_of::<UsbDescHead>() <= buffer.len() {
@@ -205,12 +206,12 @@ fn find_hid_descriptor_in_config(
                         let len = next_header.len as usize;
                         if next_offset + len > buffer.len() {
                             log::error!("USB HID: HID descriptor length overflows config buffer");
-                            return Err(efi::Status::DEVICE_ERROR);
+                            return Err(EfiError::DeviceError);
                         }
                         let min_size = size_of::<EfiUsbHidDescriptor>() + size_of::<HidClassDescriptor>();
                         if len < min_size {
                             log::error!("USB HID: HID descriptor too short for header + class descriptor");
-                            return Err(efi::Status::DEVICE_ERROR);
+                            return Err(EfiError::DeviceError);
                         }
                         return Ok(HidDescriptor { data: buffer[next_offset..next_offset + len].to_vec() });
                     }
@@ -223,7 +224,7 @@ fn find_hid_descriptor_in_config(
         cursor += header.len as usize;
     }
 
-    Err(efi::Status::UNSUPPORTED)
+    Err(EfiError::Unsupported)
 }
 
 #[cfg(test)]
@@ -343,7 +344,7 @@ mod test {
         // Buffer has the UsbDescHead for an interface (2 bytes match) but is too short
         // for a full InterfaceDescriptor.
         let buffer = vec![9, USB_DESC_TYPE_INTERFACE, 0, 0];
-        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), efi::Status::UNSUPPORTED);
+        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), EfiError::Unsupported);
     }
 
     // ---- find_hid_descriptor_in_config tests ----
@@ -367,41 +368,41 @@ mod test {
     fn find_hid_desc_fails_for_wrong_interface_number() {
         let interface = make_interface(1, 0, 1);
         let buffer = concat(&[&interface_bytes(0, 0, 1), &hid_bytes(64)]);
-        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), efi::Status::UNSUPPORTED);
+        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), EfiError::Unsupported);
     }
 
     #[test]
     fn find_hid_desc_fails_for_wrong_alternate_setting() {
         let interface = make_interface(0, 1, 1);
         let buffer = concat(&[&interface_bytes(0, 0, 1), &hid_bytes(64)]);
-        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), efi::Status::UNSUPPORTED);
+        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), EfiError::Unsupported);
     }
 
     #[test]
     fn find_hid_desc_fails_when_non_hid_follows_interface() {
         let interface = make_interface(0, 0, 1);
         let buffer = concat(&[&interface_bytes(0, 0, 1), &endpoint_bytes(0x81, USB_ENDPOINT_INTERRUPT)]);
-        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), efi::Status::UNSUPPORTED);
+        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), EfiError::Unsupported);
     }
 
     #[test]
     fn find_hid_desc_fails_on_empty_buffer() {
         let interface = make_interface(0, 0, 1);
-        assert_eq!(find_hid_descriptor_in_config(&[], &interface).unwrap_err(), efi::Status::UNSUPPORTED);
+        assert_eq!(find_hid_descriptor_in_config(&[], &interface).unwrap_err(), EfiError::Unsupported);
     }
 
     #[test]
     fn find_hid_desc_handles_zero_length_descriptor() {
         let interface = make_interface(0, 0, 1);
         let buffer = vec![0, USB_DESC_TYPE_INTERFACE];
-        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), efi::Status::UNSUPPORTED);
+        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), EfiError::Unsupported);
     }
 
     #[test]
     fn find_hid_desc_fails_when_buffer_truncated_after_interface() {
         let interface = make_interface(0, 0, 1);
         let buffer = interface_bytes(0, 0, 1);
-        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), efi::Status::UNSUPPORTED);
+        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), EfiError::Unsupported);
     }
 
     #[test]
@@ -410,7 +411,7 @@ mod test {
         // HID descriptor claims length of 9 bytes but buffer only has 4 bytes after the interface.
         let mut buffer = interface_bytes(0, 0, 1);
         buffer.extend_from_slice(&[9, USB_DESC_TYPE_HID, 0x11, 0x01]);
-        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), efi::Status::DEVICE_ERROR);
+        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), EfiError::DeviceError);
     }
 
     #[test]
@@ -427,7 +428,7 @@ mod test {
         buffer.extend_from_slice(&hid);
         // Pad buffer to avoid the overflow check triggering first.
         buffer.resize(buffer.len() + 16, 0);
-        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), efi::Status::DEVICE_ERROR);
+        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), EfiError::DeviceError);
     }
 
     #[test]
@@ -451,7 +452,7 @@ mod test {
     fn find_hid_desc_buffer_too_small_for_header() {
         let interface = make_interface(0, 0, 1);
         let buffer = vec![9]; // 1 byte, can't fit UsbDescHead (2 bytes)
-        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), efi::Status::UNSUPPORTED);
+        assert_eq!(find_hid_descriptor_in_config(&buffer, &interface).unwrap_err(), EfiError::Unsupported);
     }
 
     // ---- Mock USB IO protocol ----
@@ -627,7 +628,7 @@ mod test {
         let mut mock = build_mock(make_interface(0, 0, 1), vec![], vec![], vec![]);
         mock.interface_status = efi::Status::DEVICE_ERROR;
 
-        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), efi::Status::DEVICE_ERROR);
+        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), EfiError::DeviceError);
     }
 
     #[test]
@@ -636,14 +637,14 @@ mod test {
         let mock =
             build_mock(make_interface(0, 0, 1), vec![make_endpoint(0x01, USB_ENDPOINT_INTERRUPT)], vec![], vec![]);
 
-        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), efi::Status::DEVICE_ERROR);
+        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), EfiError::DeviceError);
     }
 
     #[test]
     fn read_descriptors_fails_when_no_endpoints() {
         let mock = build_mock(make_interface(0, 0, 0), vec![], vec![], vec![]);
 
-        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), efi::Status::DEVICE_ERROR);
+        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), EfiError::DeviceError);
     }
 
     #[test]
@@ -652,7 +653,7 @@ mod test {
             build_mock(make_interface(0, 0, 1), vec![make_endpoint(0x81, USB_ENDPOINT_INTERRUPT)], vec![], vec![]);
         mock.config_status = efi::Status::DEVICE_ERROR;
 
-        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), efi::Status::DEVICE_ERROR);
+        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), EfiError::DeviceError);
     }
 
     #[test]
@@ -665,7 +666,7 @@ mod test {
         );
         mock.control_statuses = vec![efi::Status::DEVICE_ERROR];
 
-        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), efi::Status::DEVICE_ERROR);
+        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), EfiError::DeviceError);
     }
 
     #[test]
@@ -679,7 +680,7 @@ mod test {
         // First control transfer (config read) succeeds, second (report read) fails.
         mock.control_statuses = vec![efi::Status::SUCCESS, efi::Status::DEVICE_ERROR];
 
-        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), efi::Status::DEVICE_ERROR);
+        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), EfiError::DeviceError);
     }
 
     #[test]
@@ -694,7 +695,7 @@ mod test {
             vec![],
         );
 
-        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), efi::Status::UNSUPPORTED);
+        assert_eq!(read_descriptors(&mock.protocol).unwrap_err(), EfiError::Unsupported);
     }
 
     #[test]

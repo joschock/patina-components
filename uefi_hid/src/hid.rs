@@ -7,12 +7,9 @@
 //! SPDX-License-Identifier: Apache-2.0
 //!
 use alloc::{boxed::Box, vec::Vec};
-use patina::{
-    component::service::uefi_services::{
-        controller_driver::{ControllerDriver, ControllerStateRef, StartContext, StopContext, SupportedContext},
-        protocol::ProtocolError,
-    },
-    error::EfiError,
+use patina::component::service::uefi_services::{
+    controller_driver::{ControllerDriver, ControllerStateRef, StartContext, StopContext, SupportedContext},
+    protocol::ProtocolError,
 };
 
 use crate::{
@@ -64,10 +61,10 @@ impl ControllerDriver for HidDriver {
             context.protocol(),
             self.new_receiver_factories(context.state_ref()),
         )
-        .map_err(|status| ProtocolError::from(EfiError::from(status)))
+        .map_err(ProtocolError::from)
     }
 
     fn stop(&self, context: &StopContext<'_, Self>, state: &mut Self::State) -> Result<(), ProtocolError> {
-        state.shutdown(context.protocol()).map_err(|status| ProtocolError::from(EfiError::from(status)))
+        state.shutdown(context.protocol()).map_err(ProtocolError::from)
     }
 }

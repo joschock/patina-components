@@ -18,7 +18,7 @@ use alloc::{
 };
 use core::ptr::NonNull;
 
-use r_efi::{efi, protocols};
+use r_efi::protocols;
 
 use hidparser::{
     ReportDescriptor, ReportField, VariableField,
@@ -30,6 +30,7 @@ use patina::{
         Service,
         uefi_services::{controller_driver::ControllerStateRef, handle::Handle, tpl::TplServices},
     },
+    error::EfiError,
     uefi::{boot_services::tpl::Tpl, tpl_mutex::TplMutex},
 };
 
@@ -194,7 +195,7 @@ impl PointerProcessor {
     }
 
     // Parses a report descriptor and registers relevant fields.
-    fn process_descriptor(&mut self, descriptor: ReportDescriptor) -> Result<(), efi::Status> {
+    fn process_descriptor(&mut self, descriptor: ReportDescriptor) -> Result<(), EfiError> {
         let multiple_reports = descriptor.input_reports.len() > 1;
         log::trace!("pointer::process_descriptor: {:?} input report(s) in descriptor", descriptor.input_reports.len(),);
 
@@ -204,7 +205,7 @@ impl PointerProcessor {
             self.report_id_present = report.report_id.is_some();
 
             if multiple_reports && !self.report_id_present {
-                return Err(efi::Status::DEVICE_ERROR);
+                return Err(EfiError::DeviceError);
             }
 
             report_data.report_size = report.size_in_bits.div_ceil(8);
@@ -244,7 +245,7 @@ impl PointerProcessor {
             );
             Ok(())
         } else {
-            Err(efi::Status::UNSUPPORTED)
+            Err(EfiError::Unsupported)
         }
     }
 
@@ -324,11 +325,8 @@ pub struct PointerHidHandler {
 fn with_pointer<R>(
     controller: ControllerStateRef<crate::hid::HidDriver>,
     operation: impl FnOnce(&PointerHidHandler) -> R,
-) -> Result<R, efi::Status> {
-    controller
-        .with_shared(|state| state.receiver::<PointerHidHandler>().map(operation))
-        .map_err(crate::to_status)?
-        .ok_or(efi::Status::DEVICE_ERROR)
+) -> Result<R, EfiError> {
+    controller.with_shared(|state| state.receiver::<PointerHidHandler>().map(operation))?.ok_or(EfiError::DeviceError)
 }
 
 impl PointerHidHandler {
@@ -340,7 +338,7 @@ impl PointerHidHandler {
         controller: Handle,
         hid_io: &dyn HidIo,
         controller_ref: ControllerStateRef<crate::hid::HidDriver>,
-    ) -> Result<Box<Self>, efi::Status> {
+    ) -> Result<Box<Self>, EfiError> {
         let mut processor = PointerProcessor::new();
         let descriptor = hid_io.get_report_descriptor()?;
         processor.process_descriptor(descriptor)?;
@@ -359,7 +357,7 @@ impl PointerHidHandler {
     fn install_protocol_interface(
         &self,
         controller: ControllerStateRef<crate::hid::HidDriver>,
-    ) -> Result<(), efi::Status> {
+    ) -> Result<(), EfiError> {
         let mode = self.initialize_mode()?;
         let context = AbsolutePointerFfi::install(self.services, controller, self, mode)?;
         match self.state.checked_lock() {
@@ -368,22 +366,22 @@ impl PointerHidHandler {
                 if let Err(status) = AbsolutePointerFfi::uninstall(self.services, controller.controller(), context) {
                     log::error!("Failed to roll back absolute_pointer after state lock failure: {status:?}");
                 }
-                return Err(crate::to_status(error));
+                return Err(EfiError::from(error));
             }
         }
         Ok(())
     }
 
-    fn initialize_mode(&self) -> Result<protocols::absolute_pointer::Mode, efi::Status> {
-        Ok(AbsolutePointerFfi::initialize_mode(&self.state.checked_lock().map_err(crate::to_status)?.processor))
+    fn initialize_mode(&self) -> Result<protocols::absolute_pointer::Mode, EfiError> {
+        Ok(AbsolutePointerFfi::initialize_mode(&self.state.checked_lock()?.processor))
     }
 
-    fn uninstall_protocol_interface(&self, controller: Handle) -> Result<(), efi::Status> {
-        let context = self.state.checked_lock().map_err(crate::to_status)?.absolute_pointer.take();
+    fn uninstall_protocol_interface(&self, controller: Handle) -> Result<(), EfiError> {
+        let context = self.state.checked_lock()?.absolute_pointer.take();
         if let Some(context) = context
             && let Err(status) = AbsolutePointerFfi::uninstall(self.services, controller, context)
         {
-            self.state.checked_lock().map_err(crate::to_status)?.absolute_pointer = Some(context);
+            self.state.checked_lock()?.absolute_pointer = Some(context);
             return Err(status);
         }
         Ok(())
@@ -398,7 +396,7 @@ impl HidReportReceiver for PointerHidHandler {
             Err(error) => log::error!("pointer::receive_report: cannot lock pointer state: {error}"),
         }
     }
-    fn shutdown(&self, controller: Handle) -> Result<(), efi::Status> {
+    fn shutdown(&self, controller: Handle) -> Result<(), EfiError> {
         self.uninstall_protocol_interface(controller)
     }
 }
@@ -610,7 +608,7 @@ pub(crate) mod test {
         });
         let result =
             PointerHidHandler::new(services, crate::test_stubs::test_handle(2), &hid_io, fixture.controller_ref());
-        assert!(matches!(result, Err(efi::Status::ACCESS_DENIED)));
+        assert!(matches!(result, Err(EfiError::AccessDenied)));
         assert_eq!(closes.get(), 2);
     }
 
@@ -757,7 +755,7 @@ pub(crate) mod test {
 
         let descriptor = descriptor_with_fields(alloc::vec![], 0);
 
-        assert_eq!(processor.process_descriptor(descriptor), Err(efi::Status::UNSUPPORTED));
+        assert_eq!(processor.process_descriptor(descriptor), Err(EfiError::Unsupported));
     }
 
     #[test]
@@ -799,7 +797,7 @@ pub(crate) mod test {
             features: alloc::vec![],
             bad_features: alloc::vec![],
         };
-        assert_eq!(processor.process_descriptor(descriptor), Err(efi::Status::DEVICE_ERROR));
+        assert_eq!(processor.process_descriptor(descriptor), Err(EfiError::DeviceError));
     }
 
     #[test]
@@ -818,7 +816,7 @@ pub(crate) mod test {
             bad_features: alloc::vec![],
         };
         // No relevant variable fields → UNSUPPORTED
-        assert_eq!(processor.process_descriptor(descriptor), Err(efi::Status::UNSUPPORTED));
+        assert_eq!(processor.process_descriptor(descriptor), Err(EfiError::Unsupported));
     }
 
     #[test]

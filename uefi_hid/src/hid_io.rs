@@ -53,6 +53,7 @@ use patina::{
             tpl::TplServices,
         },
     },
+    error::EfiError,
     uefi::{boot_services::tpl::Tpl, tpl_mutex::TplMutex},
 };
 
@@ -62,16 +63,16 @@ pub trait HidReportReceiver: Any {
     /// Passes an incoming report to the receiver for processing.
     fn receive_report(&self, report: &[u8], hid_io: &dyn HidIo);
     /// Releases this controller's published interfaces and events, retaining resources on failure for a later retry.
-    fn shutdown(&self, _controller: Handle) -> Result<(), efi::Status> {
+    fn shutdown(&self, _controller: Handle) -> Result<(), EfiError> {
         Ok(())
     }
 }
 
 /// Factory function that creates a fully initialized HidReportReceiver for a controller.
 ///
-/// Returns the receiver on success, or an error status if the device is not supported
+/// Returns the receiver on success, or an error if the device is not supported
 /// by this receiver type (e.g. wrong report descriptor).
-pub type ReceiverFactory = Box<dyn FnOnce(Handle, &dyn HidIo) -> Result<Box<dyn HidReportReceiver>, efi::Status>>;
+pub type ReceiverFactory = Box<dyn FnOnce(Handle, &dyn HidIo) -> Result<Box<dyn HidReportReceiver>, EfiError>>;
 
 /// Receiver-facing interface for interacting with a HID device.
 ///
@@ -80,9 +81,9 @@ pub type ReceiverFactory = Box<dyn FnOnce(Handle, &dyn HidIo) -> Result<Box<dyn 
 #[cfg_attr(test, automock)]
 pub trait HidIo {
     /// Returns the parsed report descriptor for the device.
-    fn get_report_descriptor(&self) -> Result<ReportDescriptor, efi::Status>;
+    fn get_report_descriptor(&self) -> Result<ReportDescriptor, EfiError>;
     /// Sends an output report to the device.
-    fn set_output_report(&self, id: Option<u8>, report: &[u8]) -> Result<(), efi::Status>;
+    fn set_output_report(&self, id: Option<u8>, report: &[u8]) -> Result<(), EfiError>;
 }
 
 // -- ReportQueue ----------------------------------------------------------
@@ -225,7 +226,7 @@ impl UefiHidIo {
         controller: ControllerStateRef<crate::hid::HidDriver>,
         hid_io: &HidIoProtocol,
         receiver_factories: Vec<ReceiverFactory>,
-    ) -> Result<Self, efi::Status> {
+    ) -> Result<Self, EfiError> {
         let report_queue = ManuallyDrop::new(Box::new(ReportQueue::new(services, controller)));
         let mut device = Self { report_queue };
         let initialize = (|| {
@@ -234,13 +235,13 @@ impl UefiHidIo {
                 .filter_map(|factory| factory(controller.controller(), hid_io).ok())
                 .collect();
             if receivers.is_empty() {
-                return Err(efi::Status::UNSUPPORTED);
+                return Err(EfiError::Unsupported);
             }
             device.report_queue.receivers = receivers;
             let notify = move || {
                 let _ = controller.with_shared_protocol(|state, hid_io| state.report_queue.process_reports(hid_io));
             };
-            let event = services.events.on_event(ServiceTpl::Callback, notify).map_err(crate::to_status)?;
+            let event = services.events.on_event(ServiceTpl::Callback, notify)?;
             {
                 let mut state = match device.report_queue.state.checked_lock() {
                     Ok(state) => state,
@@ -250,7 +251,7 @@ impl UefiHidIo {
                                 "UEFI HID: failed to close drain event after state lock failure: {cleanup_error:?}"
                             );
                         }
-                        return Err(crate::to_status(error));
+                        return Err(EfiError::from(error));
                     }
                 };
                 state.process_queue_event = Some(event);
@@ -265,7 +266,7 @@ impl UefiHidIo {
                 )
             };
             if status != efi::Status::SUCCESS {
-                return Err(status);
+                return Err(status.into());
             }
             Ok(())
         })();
@@ -315,29 +316,29 @@ impl UefiHidIo {
 }
 
 impl UefiHidIo {
-    pub(crate) fn shutdown(&self, hid_io: &HidIoProtocol) -> Result<(), efi::Status> {
+    pub(crate) fn shutdown(&self, hid_io: &HidIoProtocol) -> Result<(), EfiError> {
         {
-            let mut state = self.report_queue.state.checked_lock().map_err(crate::to_status)?;
+            let mut state = self.report_queue.state.checked_lock()?;
             if state.shutdown_complete {
                 return Ok(());
             }
             state.shutting_down = true;
         }
-        let registered = self.report_queue.state.checked_lock().map_err(crate::to_status)?.callback_registered;
+        let registered = self.report_queue.state.checked_lock()?.callback_registered;
         if registered {
             // SAFETY: ControllerDriver keeps HidIo opened until Stop or failed-Start rollback completes.
             let status = unsafe { (hid_io.unregister_report_callback)(hid_io, Some(Self::report_callback)) };
             if status != efi::Status::SUCCESS && status != efi::Status::NOT_STARTED {
-                return Err(status);
+                return Err(status.into());
             }
-            self.report_queue.state.checked_lock().map_err(crate::to_status)?.callback_registered = false;
+            self.report_queue.state.checked_lock()?.callback_registered = false;
         }
-        let event = self.report_queue.state.checked_lock().map_err(crate::to_status)?.process_queue_event.take();
+        let event = self.report_queue.state.checked_lock()?.process_queue_event.take();
         if let Some(event) = event
             && let Err(error) = self.report_queue.services.events.close_event(event)
         {
-            self.report_queue.state.checked_lock().map_err(crate::to_status)?.process_queue_event = Some(event);
-            return Err(crate::to_status(error));
+            self.report_queue.state.checked_lock()?.process_queue_event = Some(event);
+            return Err(EfiError::from(error));
         }
         let mut result = Ok(());
         for receiver in &self.report_queue.receivers {
@@ -346,7 +347,7 @@ impl UefiHidIo {
             }
         }
         result?;
-        self.report_queue.state.checked_lock().map_err(crate::to_status)?.shutdown_complete = true;
+        self.report_queue.state.checked_lock()?.shutdown_complete = true;
         Ok(())
     }
 }
@@ -499,6 +500,30 @@ pub(crate) mod test {
             Ok(())
         );
         assert_eq!(harness.stop(), efi::Status::SUCCESS);
+    }
+
+    #[test]
+    fn hid_io_converts_protocol_failures_to_typed_errors() {
+        unsafe extern "efiapi" fn descriptor(_: *const HidIoProtocol, _: *mut usize, _: *mut c_void) -> efi::Status {
+            efi::Status::ACCESS_DENIED
+        }
+        unsafe extern "efiapi" fn set_report(
+            _: *const HidIoProtocol,
+            _: u8,
+            _: HidReportType,
+            _: usize,
+            _: *mut c_void,
+        ) -> efi::Status {
+            efi::Status::WARN_UNKNOWN_GLYPH
+        }
+        let mut source = Source::new(false);
+        source.protocol.get_report_descriptor = descriptor;
+        source.protocol.set_report = set_report;
+        assert!(matches!(source.protocol.get_report_descriptor(), Err(EfiError::AccessDenied)));
+        assert_eq!(
+            source.protocol.set_output_report(None, &[1]),
+            Err(EfiError::Unknown(efi::Status::WARN_UNKNOWN_GLYPH))
+        );
     }
 
     #[test]

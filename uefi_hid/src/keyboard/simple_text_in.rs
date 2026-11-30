@@ -21,8 +21,9 @@ use patina::component::service::uefi_services::{
 };
 
 use super::{KeyboardHidHandler, with_keyboard};
-use crate::{HidServices, to_status};
+use crate::HidServices;
 use patina::component::service::uefi_services::controller_driver::ControllerStateRef;
+use patina::error::EfiError;
 
 /// FFI context for SimpleTextInput protocol.
 ///
@@ -45,13 +46,10 @@ impl SimpleTextInFfi {
         services: HidServices,
         controller_ref: ControllerStateRef<crate::hid::HidDriver>,
         handler: &KeyboardHidHandler,
-    ) -> Result<NonNull<Self>, efi::Status> {
-        let wait_for_key_event = services
-            .events
-            .on_wait_event(Tpl::Notify, move |event| {
-                Self::signal_if_key_available(services, controller_ref, event);
-            })
-            .map_err(to_status)?;
+    ) -> Result<NonNull<Self>, EfiError> {
+        let wait_for_key_event = services.events.on_wait_event(Tpl::Notify, move |event| {
+            Self::signal_if_key_available(services, controller_ref, event);
+        })?;
 
         let ctx = NonNull::new(Box::into_raw(Box::new(SimpleTextInFfi {
             simple_text_in: protocols::simple_text_input::Protocol {
@@ -74,18 +72,18 @@ impl SimpleTextInFfi {
             Err(error) => {
                 if let Err(error) = services.events.close_event(wait_for_key_event) {
                     log::error!("Failed to close wait_for_key after install failure: {:?}", error);
-                    handler.state.checked_lock().map_err(to_status)?.simple_text_in = Some(ctx);
+                    handler.state.checked_lock()?.simple_text_in = Some(ctx);
                 } else {
                     // SAFETY: ctx was not published and its event is closed.
                     drop(unsafe { Box::from_raw(ctx.as_ptr()) });
                 }
-                Err(to_status(error))
+                Err(EfiError::from(error))
             }
         }
     }
 
     /// Uninstalls the simple text in protocol and frees the context created by [`Self::install`].
-    pub(crate) fn uninstall(services: HidServices, controller: Handle, ctx: NonNull<Self>) -> Result<(), efi::Status> {
+    pub(crate) fn uninstall(services: HidServices, controller: Handle, ctx: NonNull<Self>) -> Result<(), EfiError> {
         let interface = ProtocolPtr::from_raw(ctx.as_ptr().cast()).expect("NonNull pointers are non-null");
         if let Err(error) = services.protocols.uninstall_interface(
             controller,
@@ -95,7 +93,7 @@ impl SimpleTextInFfi {
         {
             log::error!("Failed to uninstall simple_text_in interface: {:?}", error);
             // The protocol is still installed, so the context stays allocated for retry.
-            return Err(to_status(error));
+            return Err(EfiError::from(error));
         }
 
         // SAFETY: ctx remains allocated until its event is closed.
@@ -105,7 +103,7 @@ impl SimpleTextInFfi {
         {
             log::error!("Failed to close simple_text_in.wait_for_key event: {:?}", error);
             // Retain the context's event handle for retry.
-            return Err(to_status(error));
+            return Err(EfiError::from(error));
         }
 
         // SAFETY: the protocol is uninstalled and its event is closed, so no shared accesses remain.
@@ -124,12 +122,12 @@ impl SimpleTextInFfi {
         let Some(context) = context else { return efi::Status::INVALID_PARAMETER };
         with_keyboard(context.controller_ref, |keyboard| {
             if let Err(status) = keyboard.reset(extended_verification.into()) {
-                return status;
+                return status.into();
             }
             log::trace!("simple_text_in_reset: extended_verification={:?}", bool::from(extended_verification));
             efi::Status::SUCCESS
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
     }
 
     // Reads a key stroke — part of the simple_text_in protocol interface.
@@ -148,7 +146,7 @@ impl SimpleTextInFfi {
         with_keyboard(context.controller_ref, |keyboard_handler| {
             let mut state = match keyboard_handler.state.checked_lock() {
                 Ok(state) => state,
-                Err(error) => return to_status(error),
+                Err(error) => return EfiError::from(error).into(),
             };
             let kq = &mut state.key_queue;
             while let Some(mut key_data) = kq.pop_key() {
@@ -182,7 +180,7 @@ impl SimpleTextInFfi {
             }
             efi::Status::NOT_READY
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
     }
 
     /// Signals `event` if a (non-partial) key is available, discarding any leading partial keys.
@@ -320,10 +318,7 @@ pub(crate) mod test {
             events.expect_signal_event().never();
         });
         let handler = TestKeyboard::new(services);
-        assert_eq!(
-            SimpleTextInFfi::install(services, handler.controller_ref(), &handler),
-            Err(efi::Status::ACCESS_DENIED)
-        );
+        assert_eq!(SimpleTextInFfi::install(services, handler.controller_ref(), &handler), Err(EfiError::AccessDenied));
     }
 
     #[test]
@@ -360,7 +355,7 @@ pub(crate) mod test {
 
         let handler = TestKeyboard::new(services);
         let result = SimpleTextInFfi::install(services, handler.controller_ref(), &handler);
-        assert_eq!(result.err(), Some(efi::Status::UNSUPPORTED));
+        assert_eq!(result.err(), Some(EfiError::Unsupported));
     }
 
     #[test]
@@ -376,7 +371,7 @@ pub(crate) mod test {
 
         let handler = TestKeyboard::new(services);
         let result = SimpleTextInFfi::install(services, handler.controller_ref(), &handler);
-        assert_eq!(result.err(), Some(efi::Status::ACCESS_DENIED));
+        assert_eq!(result.err(), Some(EfiError::AccessDenied));
         assert_eq!(CLOSED.load(Ordering::SeqCst), 1);
     }
 
@@ -412,7 +407,7 @@ pub(crate) mod test {
         let ctx = leaked_context(services, &handler);
 
         let result = SimpleTextInFfi::uninstall(services, test_handle(0x2), ctx);
-        assert_eq!(result, Err(efi::Status::ACCESS_DENIED));
+        assert_eq!(result, Err(EfiError::AccessDenied));
 
         // SAFETY: ctx points to the still-live leaked context (uninstall failed).
         assert_eq!(unsafe { ctx.as_ref() }.controller_ref.controller(), handler.controller_ref().controller());
@@ -431,7 +426,7 @@ pub(crate) mod test {
         let handler = TestKeyboard::new(services);
         let ctx = leaked_context(services, &handler);
         let result = SimpleTextInFfi::uninstall(services, test_handle(0x2), ctx);
-        assert_eq!(result, Err(efi::Status::INVALID_PARAMETER));
+        assert_eq!(result, Err(EfiError::InvalidParameter));
     }
 
     // --- FFI callbacks ---

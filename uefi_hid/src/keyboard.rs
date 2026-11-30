@@ -44,13 +44,13 @@ use patina::{
             tpl::TplServices,
         },
     },
+    error::EfiError,
     uefi::{boot_services::tpl::Tpl, tpl_mutex::TplMutex},
 };
 
 use crate::{
     HidServices,
     hid_io::{HidIo, HidReportReceiver},
-    to_status,
 };
 
 #[cfg(feature = "ctrl-alt-del")]
@@ -141,7 +141,7 @@ impl KeyboardProcessor {
     }
 
     // Parses a report descriptor and registers input/output field handlers.
-    fn process_descriptor(&mut self, descriptor: ReportDescriptor) -> Result<(), efi::Status> {
+    fn process_descriptor(&mut self, descriptor: ReportDescriptor) -> Result<(), EfiError> {
         let multiple_reports =
             descriptor.input_reports.len() > 1 || descriptor.output_reports.len() > 1 || descriptor.features.len() > 1;
 
@@ -151,7 +151,7 @@ impl KeyboardProcessor {
             self.report_id_present = report.report_id.is_some();
 
             if multiple_reports && !self.report_id_present {
-                return Err(efi::Status::DEVICE_ERROR);
+                return Err(EfiError::DeviceError);
             }
 
             report_data_spec.report_size = report.size_in_bits.div_ceil(8);
@@ -195,7 +195,7 @@ impl KeyboardProcessor {
             self.report_id_present = report.report_id.is_some();
 
             if multiple_reports && !self.report_id_present {
-                return Err(efi::Status::DEVICE_ERROR);
+                return Err(EfiError::DeviceError);
             }
 
             report_builder.report_size = usize::div_ceil(report.size_in_bits, 8);
@@ -219,7 +219,7 @@ impl KeyboardProcessor {
 
         if self.input_reports.is_empty() && self.output_builders.is_empty() {
             log::trace!("process_descriptor: no relevant keyboard fields found");
-            Err(efi::Status::UNSUPPORTED)
+            Err(EfiError::Unsupported)
         } else {
             log::trace!(
                 "process_descriptor: {:?} input report(s) with {:?} variable/{:?} array fields, {:?} output builder(s)",
@@ -371,7 +371,7 @@ impl KeyboardProcessor {
         &mut self,
         notification_handle: usize,
         kq: &mut key_queue::KeyQueue,
-    ) -> Result<(), efi::Status> {
+    ) -> Result<(), EfiError> {
         if let Some(entry) = self.notification_callbacks.remove(&notification_handle) {
             let removed_key = entry.0;
             if !self.notification_callbacks.values().any(|(key, _)| *key == removed_key) {
@@ -379,7 +379,7 @@ impl KeyboardProcessor {
             }
             Ok(())
         } else {
-            Err(efi::Status::INVALID_PARAMETER)
+            Err(EfiError::InvalidParameter)
         }
     }
 
@@ -448,11 +448,8 @@ pub struct KeyboardHidHandler {
 fn with_keyboard<R>(
     controller: ControllerStateRef<crate::hid::HidDriver>,
     operation: impl FnOnce(&KeyboardHidHandler) -> R,
-) -> Result<R, efi::Status> {
-    controller
-        .with_shared(|state| state.receiver::<KeyboardHidHandler>().map(operation))
-        .map_err(to_status)?
-        .ok_or(efi::Status::DEVICE_ERROR)
+) -> Result<R, EfiError> {
+    controller.with_shared(|state| state.receiver::<KeyboardHidHandler>().map(operation))?.ok_or(EfiError::DeviceError)
 }
 
 impl KeyboardHidHandler {
@@ -461,7 +458,7 @@ impl KeyboardHidHandler {
     fn install_protocol_interfaces(
         &self,
         controller: ControllerStateRef<crate::hid::HidDriver>,
-    ) -> Result<(), efi::Status> {
+    ) -> Result<(), EfiError> {
         let sti = simple_text_in::SimpleTextInFfi::install(self.services, controller, self)?;
         match self.state.checked_lock() {
             Ok(mut state) => state.simple_text_in = Some(sti),
@@ -471,7 +468,7 @@ impl KeyboardHidHandler {
                 {
                     log::error!("Failed to roll back simple_text_in after state lock failure: {status:?}");
                 }
-                return Err(to_status(error));
+                return Err(EfiError::from(error));
             }
         }
         let sti_ex = simple_text_in_ex::SimpleTextInExFfi::install(self.services, controller, self)?;
@@ -483,7 +480,7 @@ impl KeyboardHidHandler {
                 {
                     log::error!("Failed to roll back simple_text_in_ex after state lock failure: {status:?}");
                 }
-                return Err(to_status(error));
+                return Err(EfiError::from(error));
             }
         }
         Ok(())
@@ -493,31 +490,31 @@ impl KeyboardHidHandler {
     // An interface that fails to uninstall stays recorded.
     //
     // Each interface is taken out of the state before uninstalling, since the lock cannot be held across the uninstall.
-    fn uninstall_protocol_interfaces(&self, controller: Handle) -> Result<(), efi::Status> {
+    fn uninstall_protocol_interfaces(&self, controller: Handle) -> Result<(), EfiError> {
         let mut result = Ok(());
-        let sti = self.state.checked_lock().map_err(to_status)?.simple_text_in.take();
+        let sti = self.state.checked_lock()?.simple_text_in.take();
         if let Some(sti) = sti
             && let Err(status) = simple_text_in::SimpleTextInFfi::uninstall(self.services, controller, sti)
         {
             log::error!("Failed to uninstall simple_text_in: {:?}", status);
-            self.state.checked_lock().map_err(to_status)?.simple_text_in = Some(sti);
+            self.state.checked_lock()?.simple_text_in = Some(sti);
             result = Err(status);
         }
-        let sti_ex = self.state.checked_lock().map_err(to_status)?.simple_text_in_ex.take();
+        let sti_ex = self.state.checked_lock()?.simple_text_in_ex.take();
         if let Some(sti_ex) = sti_ex
             && let Err(status) = simple_text_in_ex::SimpleTextInExFfi::uninstall(self.services, controller, sti_ex)
         {
             log::error!("Failed to uninstall simple_text_in_ex: {:?}", status);
-            self.state.checked_lock().map_err(to_status)?.simple_text_in_ex = Some(sti_ex);
+            self.state.checked_lock()?.simple_text_in_ex = Some(sti_ex);
             return result.and(Err(status));
         }
         result.and(self.uninstall_simple_text_in_ex_events())
     }
 
     // Event callbacks retain only the controller reference, so cleanup does not need a live FFI context.
-    fn uninstall_simple_text_in_ex_events(&self) -> Result<(), efi::Status> {
+    fn uninstall_simple_text_in_ex_events(&self) -> Result<(), EfiError> {
         let (wait_for_key_ex_event, key_notify_event) = {
-            let mut state = self.state.checked_lock().map_err(to_status)?;
+            let mut state = self.state.checked_lock()?;
             (state.wait_for_key_ex_event.take(), state.key_notify_event.take())
         };
         let mut result = Ok(());
@@ -525,15 +522,15 @@ impl KeyboardHidHandler {
             && let Err(error) = self.services.events.close_event(event)
         {
             log::error!("Failed to close wait_for_key_ex event: {:?}", error);
-            self.state.checked_lock().map_err(to_status)?.wait_for_key_ex_event = Some(event);
-            result = Err(to_status(error));
+            self.state.checked_lock()?.wait_for_key_ex_event = Some(event);
+            result = Err(EfiError::from(error));
         }
         if let Some(event) = key_notify_event
             && let Err(error) = self.services.events.close_event(event)
         {
             log::error!("Failed to close key_notify_event: {:?}", error);
-            self.state.checked_lock().map_err(to_status)?.key_notify_event = Some(event);
-            result = result.and(Err(to_status(error)));
+            self.state.checked_lock()?.key_notify_event = Some(event);
+            result = result.and(Err(EfiError::from(error)));
         }
         result
     }
@@ -542,68 +539,60 @@ impl KeyboardHidHandler {
     fn install_layout_change_event(
         &self,
         controller: ControllerStateRef<crate::hid::HidDriver>,
-    ) -> Result<(), efi::Status> {
-        let event = self
-            .services
-            .events
-            .on_event_group(
-                protocols::hii_database::SET_KEYBOARD_LAYOUT_EVENT_GUID.into(),
-                ServiceTpl::Notify,
-                move || {
-                    let _ = with_keyboard(controller, Self::on_layout_update);
-                },
-            )
-            .map_err(to_status)?;
+    ) -> Result<(), EfiError> {
+        let event = self.services.events.on_event_group(
+            protocols::hii_database::SET_KEYBOARD_LAYOUT_EVENT_GUID.into(),
+            ServiceTpl::Notify,
+            move || {
+                let _ = with_keyboard(controller, Self::on_layout_update);
+            },
+        )?;
         match self.state.checked_lock() {
             Ok(mut state) => state.layout_change_event = Some(event),
             Err(error) => {
                 if let Err(cleanup_error) = self.services.events.close_event(event) {
                     log::error!("Failed to roll back layout_change_event after state lock failure: {cleanup_error:?}");
                 }
-                return Err(to_status(error));
+                return Err(EfiError::from(error));
             }
         }
         Ok(())
     }
 
     // Closes the layout change event.
-    fn uninstall_layout_change_event(&self) -> Result<(), efi::Status> {
-        let Some(layout_change_event) = self.state.checked_lock().map_err(to_status)?.layout_change_event.take() else {
+    fn uninstall_layout_change_event(&self) -> Result<(), EfiError> {
+        let Some(layout_change_event) = self.state.checked_lock()?.layout_change_event.take() else {
             return Ok(());
         };
         if let Err(error) = self.services.events.close_event(layout_change_event) {
             log::error!("Failed to close layout_change_event event: {:?}", error);
-            self.state.checked_lock().map_err(to_status)?.layout_change_event = Some(layout_change_event);
-            return Err(to_status(error));
+            self.state.checked_lock()?.layout_change_event = Some(layout_change_event);
+            return Err(EfiError::from(error));
         }
         Ok(())
     }
 
     // Creates the repeat key timer event used for keystroke repeat when a key is held.
-    fn install_repeat_timer(&self, controller: ControllerStateRef<crate::hid::HidDriver>) -> Result<(), efi::Status> {
-        let event = self
-            .services
-            .timers
-            .on_timer_event(ServiceTpl::Notify, move || {
-                let _ = with_keyboard(controller, Self::on_repeat_timer);
-            })
-            .map_err(to_status)?;
+    fn install_repeat_timer(&self, controller: ControllerStateRef<crate::hid::HidDriver>) -> Result<(), EfiError> {
+        let event = self.services.timers.on_timer_event(ServiceTpl::Notify, move || {
+            let _ = with_keyboard(controller, Self::on_repeat_timer);
+        })?;
         match self.state.checked_lock() {
             Ok(mut state) => state.repeat_timer_event = Some(event),
             Err(error) => {
                 if let Err(cleanup_error) = self.services.events.close_event(event) {
                     log::error!("Failed to roll back repeat_timer after state lock failure: {cleanup_error:?}");
                 }
-                return Err(to_status(error));
+                return Err(EfiError::from(error));
             }
         }
         Ok(())
     }
 
     // Closing the repeat timer event also stops its timer.
-    fn uninstall_repeat_timer(&self) -> Result<(), efi::Status> {
+    fn uninstall_repeat_timer(&self) -> Result<(), EfiError> {
         let repeat_timer_event = {
-            let mut state = self.state.checked_lock().map_err(to_status)?;
+            let mut state = self.state.checked_lock()?;
             state.processor.repeat_key = None;
             state.repeat_timer_event.take()
         };
@@ -611,25 +600,25 @@ impl KeyboardHidHandler {
             && let Err(error) = self.services.events.close_event(repeat_timer_event)
         {
             log::error!("Failed to close repeat_timer event: {:?}", error);
-            self.state.checked_lock().map_err(to_status)?.repeat_timer_event = Some(repeat_timer_event);
-            return Err(to_status(error));
+            self.state.checked_lock()?.repeat_timer_event = Some(repeat_timer_event);
+            return Err(EfiError::from(error));
         }
         Ok(())
     }
 
     // Locates the HII database protocol.
-    fn locate_hii_database(services: HidServices) -> Result<*mut protocols::hii_database::Protocol, efi::Status> {
+    fn locate_hii_database(services: HidServices) -> Result<*mut protocols::hii_database::Protocol, EfiError> {
         services
             .protocols
             .locate_interface(protocols::hii_database::PROTOCOL_GUID.into())
             .map(|ptr| ptr.as_raw() as *mut protocols::hii_database::Protocol)
-            .map_err(to_status)
+            .map_err(EfiError::from)
     }
 
     // Installs the default US keyboard layout via the HII database.
     //
     // Takes no `self` borrow: setting the layout signals the layout change event, whose callback accesses the handler.
-    fn install_default_layout(services: HidServices) -> Result<(), efi::Status> {
+    fn install_default_layout(services: HidServices) -> Result<(), EfiError> {
         let hii_database_protocol_ptr = match Self::locate_hii_database(services) {
             Ok(ptr) => ptr,
             Err(status) => {
@@ -641,7 +630,7 @@ impl KeyboardHidHandler {
         // SAFETY: Dereferencing the protocol pointer returned from locate_protocol; null handled by the else branch.
         let Some(hii_database_protocol) = (unsafe { hii_database_protocol_ptr.as_ref() }) else {
             log::error!("keyboard::install_default_layout: locate_protocol returned null pointer.");
-            return Err(efi::Status::NOT_FOUND);
+            return Err(EfiError::NotFound);
         };
 
         let mut hii_handle: r_efi::hii::Handle = ptr::null_mut();
@@ -657,7 +646,7 @@ impl KeyboardHidHandler {
 
         if status.is_error() {
             log::error!("keyboard::install_default_layout: Failed to install keyboard layout package: {:x?}", status);
-            return Err(status);
+            return Err(status.into());
         }
 
         // SAFETY: hii_database_protocol_ptr is valid and the layout GUID pointer references a static GUID.
@@ -669,7 +658,7 @@ impl KeyboardHidHandler {
         };
         if status.is_error() {
             log::error!("keyboard::install_default_layout: Failed to set keyboard layout: {:x?}", status);
-            return Err(status);
+            return Err(status.into());
         }
 
         Ok(())
@@ -681,14 +670,14 @@ impl KeyboardHidHandler {
     fn initialize_keyboard_layout(
         &self,
         controller: ControllerStateRef<crate::hid::HidDriver>,
-    ) -> Result<bool, efi::Status> {
+    ) -> Result<bool, EfiError> {
         log::trace!("initialize_keyboard_layout: setting up keyboard layout");
         self.install_layout_change_event(controller)?;
 
         // Fake signal event to pick up any existing layout.
         self.on_layout_update();
 
-        Ok(self.state.checked_lock().map_err(to_status)?.key_queue.layout().is_none())
+        Ok(self.state.checked_lock()?.key_queue.layout().is_none())
     }
 
     // Sends HID output reports to the device.
@@ -696,7 +685,7 @@ impl KeyboardHidHandler {
         &self,
         hid_io: &dyn HidIo,
         output_reports: Vec<(Option<ReportId>, Vec<u8>)>,
-    ) -> Result<(), efi::Status> {
+    ) -> Result<(), EfiError> {
         if !output_reports.is_empty() {
             log::trace!("send_output_reports: sending {:?} report(s)", output_reports.len());
         }
@@ -711,8 +700,8 @@ impl KeyboardHidHandler {
     }
 
     /// Resets the keyboard driver state.
-    pub fn reset(&self, extended_verification: bool) -> Result<(), efi::Status> {
-        let state = &mut *self.state.checked_lock().map_err(to_status)?;
+    pub fn reset(&self, extended_verification: bool) -> Result<(), EfiError> {
+        let state = &mut *self.state.checked_lock()?;
         state.processor.reset(&mut state.key_queue, extended_verification);
         // Cancel any active repeat timer (processor reset cleared the repeat key).
         if let Some(repeat_timer_event) = state.repeat_timer_event
@@ -724,24 +713,24 @@ impl KeyboardHidHandler {
     }
 
     /// Returns a clone of the keystroke at the front of the keystroke queue.
-    pub fn peek_key(&self) -> Result<Option<protocols::simple_text_input_ex::KeyData>, efi::Status> {
-        Ok(self.state.checked_lock().map_err(to_status)?.key_queue.peek_key())
+    pub fn peek_key(&self) -> Result<Option<protocols::simple_text_input_ex::KeyData>, EfiError> {
+        Ok(self.state.checked_lock()?.key_queue.peek_key())
     }
 
     /// Removes and returns the keystroke at the front of the keystroke queue.
-    pub fn pop_key(&self) -> Result<Option<protocols::simple_text_input_ex::KeyData>, efi::Status> {
-        Ok(self.state.checked_lock().map_err(to_status)?.key_queue.pop_key())
+    pub fn pop_key(&self) -> Result<Option<protocols::simple_text_input_ex::KeyData>, EfiError> {
+        Ok(self.state.checked_lock()?.key_queue.pop_key())
     }
 
     /// Returns the current key state (i.e. the SHIFT and TOGGLE state).
-    pub fn get_key_state(&self) -> Result<protocols::simple_text_input_ex::KeyState, efi::Status> {
-        Ok(self.state.checked_lock().map_err(to_status)?.key_queue.init_key_state())
+    pub fn get_key_state(&self) -> Result<protocols::simple_text_input_ex::KeyState, EfiError> {
+        Ok(self.state.checked_lock()?.key_queue.init_key_state())
     }
 
     /// Sets the keyboard toggle state and sends updated LED reports to the device.
-    pub fn set_key_toggle_state(&self, toggle_state: u8, hid_io: &dyn HidIo) -> Result<(), efi::Status> {
+    pub fn set_key_toggle_state(&self, toggle_state: u8, hid_io: &dyn HidIo) -> Result<(), EfiError> {
         let output_reports = {
-            let state = &mut *self.state.checked_lock().map_err(to_status)?;
+            let state = &mut *self.state.checked_lock()?;
             state.key_queue.set_key_toggle_state(toggle_state);
             let current_leds: BTreeSet<Usage> = state.key_queue.active_leds().iter().cloned().collect();
             if current_leds == state.processor.led_state {
@@ -761,14 +750,14 @@ impl KeyboardHidHandler {
         &self,
         key_data: protocols::simple_text_input_ex::KeyData,
         key_notification_function: protocols::simple_text_input_ex::KeyNotifyFunction,
-    ) -> Result<usize, efi::Status> {
-        let state = &mut *self.state.checked_lock().map_err(to_status)?;
+    ) -> Result<usize, EfiError> {
+        let state = &mut *self.state.checked_lock()?;
         Ok(state.processor.insert_key_notify_callback(key_data, key_notification_function, &mut state.key_queue))
     }
 
     /// Unregisters a previously registered key notify callback function.
-    pub fn remove_key_notify_callback(&self, notification_handle: usize) -> Result<(), efi::Status> {
-        let state = &mut *self.state.checked_lock().map_err(to_status)?;
+    pub fn remove_key_notify_callback(&self, notification_handle: usize) -> Result<(), EfiError> {
+        let state = &mut *self.state.checked_lock()?;
         state.processor.remove_key_notify_callback(notification_handle, &mut state.key_queue)
     }
 
@@ -777,9 +766,9 @@ impl KeyboardHidHandler {
         &self,
     ) -> Result<
         (Option<protocols::simple_text_input_ex::KeyData>, Vec<protocols::simple_text_input_ex::KeyNotifyFunction>),
-        efi::Status,
+        EfiError,
     > {
-        let state = &mut *self.state.checked_lock().map_err(to_status)?;
+        let state = &mut *self.state.checked_lock()?;
         Ok(state.processor.pending_callbacks(&mut state.key_queue))
     }
 
@@ -794,8 +783,8 @@ impl KeyboardHidHandler {
     }
 
     #[cfg(test)]
-    pub fn process_descriptor(&self, descriptor: ReportDescriptor) -> Result<(), efi::Status> {
-        self.state.checked_lock().map_err(to_status)?.processor.process_descriptor(descriptor)
+    pub fn process_descriptor(&self, descriptor: ReportDescriptor) -> Result<(), EfiError> {
+        self.state.checked_lock()?.processor.process_descriptor(descriptor)
     }
 
     #[cfg(test)]
@@ -1047,7 +1036,7 @@ impl KeyboardHidHandler {
         controller: Handle,
         hid_io: &dyn HidIo,
         controller_ref: ControllerStateRef<crate::hid::HidDriver>,
-    ) -> Result<Box<Self>, efi::Status> {
+    ) -> Result<Box<Self>, EfiError> {
         let mut processor = KeyboardProcessor::new();
         let descriptor = hid_io.get_report_descriptor()?;
         processor.process_descriptor(descriptor)?;
@@ -1112,8 +1101,8 @@ impl HidReportReceiver for KeyboardHidHandler {
     fn receive_report(&self, report: &[u8], hid_io: &dyn HidIo) {
         KeyboardHidHandler::receive_report(self, report, hid_io)
     }
-    fn shutdown(&self, controller: Handle) -> Result<(), efi::Status> {
-        if self.teardown(controller) { Ok(()) } else { Err(efi::Status::DEVICE_ERROR) }
+    fn shutdown(&self, controller: Handle) -> Result<(), EfiError> {
+        if self.teardown(controller) { Ok(()) } else { Err(EfiError::DeviceError) }
     }
 }
 
@@ -1357,7 +1346,7 @@ pub(crate) mod test {
     #[test]
     fn process_descriptor_with_no_relevant_fields_returns_unsupported() {
         let mut processor = KeyboardProcessor::new();
-        assert_eq!(processor.process_descriptor(empty_descriptor()), Err(efi::Status::UNSUPPORTED));
+        assert_eq!(processor.process_descriptor(empty_descriptor()), Err(EfiError::Unsupported));
     }
 
     #[test]
@@ -1469,7 +1458,7 @@ pub(crate) mod test {
     fn remove_key_notify_invalid_returns_error() {
         let mut processor = KeyboardProcessor::new();
         let mut kq = key_queue::KeyQueue::default();
-        assert_eq!(processor.remove_key_notify_callback(42, &mut kq), Err(efi::Status::INVALID_PARAMETER));
+        assert_eq!(processor.remove_key_notify_callback(42, &mut kq), Err(EfiError::InvalidParameter));
     }
 
     #[test]
@@ -1564,7 +1553,7 @@ pub(crate) mod test {
             features: vec![],
             bad_features: vec![],
         };
-        assert_eq!(processor.process_descriptor(descriptor), Err(efi::Status::DEVICE_ERROR));
+        assert_eq!(processor.process_descriptor(descriptor), Err(EfiError::DeviceError));
     }
 
     #[test]
@@ -1593,7 +1582,7 @@ pub(crate) mod test {
             features: vec![],
             bad_features: vec![],
         };
-        assert_eq!(processor.process_descriptor(descriptor), Err(efi::Status::DEVICE_ERROR));
+        assert_eq!(processor.process_descriptor(descriptor), Err(EfiError::DeviceError));
     }
 
     #[test]
@@ -2384,7 +2373,7 @@ pub(crate) mod test {
             hid_io.expect_get_report_descriptor().returning(|| Ok(keyboard_with_leds_descriptor()));
             let result =
                 KeyboardHidHandler::new(services, crate::test_stubs::test_handle(2), &hid_io, fixture.controller_ref());
-            assert!(matches!(result, Err(efi::Status::UNSUPPORTED)));
+            assert!(matches!(result, Err(EfiError::Unsupported)));
             assert_eq!(*closed.borrow(), vec![test_event(0x43), test_event(0x42)]);
         }
 
@@ -2424,7 +2413,7 @@ pub(crate) mod test {
             hid_io.expect_get_report_descriptor().returning(|| Ok(keyboard_with_leds_descriptor()));
             let result =
                 KeyboardHidHandler::new(services, crate::test_stubs::test_handle(2), &hid_io, fixture.controller_ref());
-            assert!(matches!(result, Err(efi::Status::ACCESS_DENIED)));
+            assert!(matches!(result, Err(EfiError::AccessDenied)));
             assert_eq!(closes.get(), 2);
             assert_eq!(
                 // SAFETY: failed cleanup leaves the ABI context allocated, independently of the failed handler.
@@ -2497,7 +2486,7 @@ pub(crate) mod test {
                 state.repeat_timer_event = Some(test_event(0x42));
                 state.processor.repeat_key = Some(Usage::from(0x00070004u32));
             }
-            assert_eq!(handler.uninstall_repeat_timer(), Err(efi::Status::INVALID_PARAMETER));
+            assert_eq!(handler.uninstall_repeat_timer(), Err(EfiError::InvalidParameter));
             assert!(
                 handler.state.checked_lock().expect("test state lock must be available").processor.repeat_key.is_none()
             );
@@ -2556,7 +2545,7 @@ pub(crate) mod test {
 
             assert_eq!(
                 handler.uninstall_protocol_interfaces(crate::test_stubs::test_handle(2)),
-                Err(efi::Status::ACCESS_DENIED)
+                Err(EfiError::AccessDenied)
             );
             handler.state.checked_lock().expect("test state lock must be available").simple_text_in = Some(ctx);
             assert!(!handler.teardown(crate::test_stubs::test_handle(2)));

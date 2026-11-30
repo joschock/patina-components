@@ -58,11 +58,6 @@ pub struct HidServices {
     pub(crate) tpl: Service<dyn TplServices>,
 }
 
-/// Converts a UEFI service error (e.g. `ProtocolError`, `EventError`) into an `efi::Status`.
-pub(crate) fn to_status(error: impl Into<patina::error::EfiError>) -> efi::Status {
-    error.into().into()
-}
-
 /// UEFI HID Patina component.
 ///
 /// When dispatched, installs a UEFI Driver Binding that consumes HidIo

@@ -15,6 +15,7 @@ pub use patina::vendor_protocols::hid_io::{HID_IO_PROTOCOL_GUID, HidIoProtocol, 
 use alloc::vec;
 use core::ffi::c_void;
 
+use patina::error::EfiError;
 use r_efi::efi;
 
 use super::HidIo;
@@ -28,7 +29,7 @@ const INITIAL_REPORT_DESCRIPTOR_SIZE: usize = 4096;
 ///
 /// Tries an initial 4KB buffer first. If the device returns `BUFFER_TOO_SMALL`,
 /// re-allocates to the exact required size and retries.
-fn get_report_descriptor_impl(hid_io: &HidIoProtocol) -> Result<ReportDescriptor, efi::Status> {
+fn get_report_descriptor_impl(hid_io: &HidIoProtocol) -> Result<ReportDescriptor, EfiError> {
     let mut report_descriptor_size = INITIAL_REPORT_DESCRIPTOR_SIZE;
     let mut buffer = vec![0u8; report_descriptor_size];
 
@@ -56,17 +57,17 @@ fn get_report_descriptor_impl(hid_io: &HidIoProtocol) -> Result<ReportDescriptor
                 efi::Status::SUCCESS => {
                     buffer.truncate(report_descriptor_size);
                 }
-                err => return Err(err),
+                err => return Err(err.into()),
             }
         }
-        err => return Err(err),
+        err => return Err(err.into()),
     }
 
-    hidparser::parse_report_descriptor(&buffer).map_err(|_| efi::Status::DEVICE_ERROR)
+    hidparser::parse_report_descriptor(&buffer).map_err(|_| EfiError::DeviceError)
 }
 
 /// Sends an output report through the HidIo protocol.
-fn set_output_report_impl(hid_io: &HidIoProtocol, id: Option<u8>, report: &[u8]) -> Result<(), efi::Status> {
+fn set_output_report_impl(hid_io: &HidIoProtocol, id: Option<u8>, report: &[u8]) -> Result<(), EfiError> {
     // SAFETY: hid_io points to a valid HidIoProtocol; report buffer and size are valid.
     match unsafe {
         (hid_io.set_report)(
@@ -78,16 +79,16 @@ fn set_output_report_impl(hid_io: &HidIoProtocol, id: Option<u8>, report: &[u8])
         )
     } {
         efi::Status::SUCCESS => Ok(()),
-        err => Err(err),
+        err => Err(err.into()),
     }
 }
 
 impl HidIo for HidIoProtocol {
-    fn get_report_descriptor(&self) -> Result<ReportDescriptor, efi::Status> {
+    fn get_report_descriptor(&self) -> Result<ReportDescriptor, EfiError> {
         get_report_descriptor_impl(self)
     }
 
-    fn set_output_report(&self, id: Option<u8>, report: &[u8]) -> Result<(), efi::Status> {
+    fn set_output_report(&self, id: Option<u8>, report: &[u8]) -> Result<(), EfiError> {
         set_output_report_impl(self, id, report)
     }
 }

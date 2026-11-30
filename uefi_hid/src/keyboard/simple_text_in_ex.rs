@@ -22,7 +22,8 @@ use patina::component::service::uefi_services::{
 };
 
 use super::{KeyboardHidHandler, with_keyboard};
-use crate::{HidServices, to_status};
+use crate::HidServices;
+use patina::error::EfiError;
 
 /// FFI context for SimpleTextInputEx protocol.
 ///
@@ -47,20 +48,17 @@ impl SimpleTextInExFfi {
         services: HidServices,
         controller_ref: ControllerStateRef<crate::hid::HidDriver>,
         handler: &KeyboardHidHandler,
-    ) -> Result<NonNull<Self>, efi::Status> {
-        let wait_for_key_event = services
-            .events
-            .on_wait_event(ServiceTpl::Notify, move |event| {
-                Self::signal_if_key_available(services, controller_ref, event);
-            })
-            .map_err(to_status)?;
+    ) -> Result<NonNull<Self>, EfiError> {
+        let wait_for_key_event = services.events.on_wait_event(ServiceTpl::Notify, move |event| {
+            Self::signal_if_key_available(services, controller_ref, event);
+        })?;
         match handler.state.checked_lock() {
             Ok(mut state) => state.wait_for_key_ex_event = Some(wait_for_key_event),
             Err(error) => {
                 if let Err(cleanup_error) = services.events.close_event(wait_for_key_event) {
                     log::error!("Failed to roll back wait_for_key_ex after state lock failure: {cleanup_error:?}");
                 }
-                return Err(to_status(error));
+                return Err(EfiError::from(error));
             }
         }
 
@@ -72,7 +70,7 @@ impl SimpleTextInExFfi {
                     if let Err(status) = handler.uninstall_simple_text_in_ex_events() {
                         log::error!("Failed to clean up simple_text_in_ex events after install failure: {status:x?}");
                     }
-                    return Err(to_status(error));
+                    return Err(EfiError::from(error));
                 }
             };
         match handler.state.checked_lock() {
@@ -84,7 +82,7 @@ impl SimpleTextInExFfi {
                 if let Err(status) = handler.uninstall_simple_text_in_ex_events() {
                     log::error!("Failed to roll back simple_text_in_ex events after state lock failure: {status:?}");
                 }
-                return Err(to_status(error));
+                return Err(EfiError::from(error));
             }
         }
 
@@ -115,13 +113,13 @@ impl SimpleTextInExFfi {
                 if let Err(status) = handler.uninstall_simple_text_in_ex_events() {
                     log::error!("Failed to clean up simple_text_in_ex events after install failure: {status:x?}");
                 }
-                Err(to_status(error))
+                Err(EfiError::from(error))
             }
         }
     }
 
     /// Uninstalls the simple text in ex protocol and frees its context. The handler closes its events separately.
-    pub(crate) fn uninstall(services: HidServices, controller: Handle, ctx: NonNull<Self>) -> Result<(), efi::Status> {
+    pub(crate) fn uninstall(services: HidServices, controller: Handle, ctx: NonNull<Self>) -> Result<(), EfiError> {
         let interface = ProtocolPtr::from_raw(ctx.as_ptr().cast()).expect("NonNull pointers are non-null");
         if let Err(error) = services.protocols.uninstall_interface(
             controller,
@@ -131,7 +129,7 @@ impl SimpleTextInExFfi {
         {
             log::error!("Failed to uninstall simple_text_in_ex interface: {:?}", error);
             // The protocol is still installed, so the context stays allocated for retry.
-            return Err(to_status(error));
+            return Err(EfiError::from(error));
         }
 
         // SAFETY: the protocol is uninstalled, and event callbacks do not reference this context.
@@ -149,12 +147,12 @@ impl SimpleTextInExFfi {
         let Some(context) = context else { return efi::Status::INVALID_PARAMETER };
         with_keyboard(context.controller_ref, |keyboard_handler| {
             if let Err(status) = keyboard_handler.reset(extended_verification.into()) {
-                return status;
+                return status.into();
             }
             log::trace!("simple_text_in_ex_reset: extended_verification={:?}", bool::from(extended_verification));
             efi::Status::SUCCESS
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
     }
 
     // Reads a key stroke — part of the simple_text_in_ex protocol interface.
@@ -172,7 +170,7 @@ impl SimpleTextInExFfi {
         with_keyboard(context.controller_ref, |keyboard_handler| {
             let mut state = match keyboard_handler.state.checked_lock() {
                 Ok(state) => state,
-                Err(error) => return to_status(error),
+                Err(error) => return EfiError::from(error).into(),
             };
             let kq = &mut state.key_queue;
             if let Some(key) = kq.pop_key() {
@@ -192,7 +190,7 @@ impl SimpleTextInExFfi {
                 efi::Status::NOT_READY
             }
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
     }
 
     // Sets the keyboard toggle state — part of the simple_text_in_ex protocol interface.
@@ -215,12 +213,12 @@ impl SimpleTextInExFfi {
                 };
                 // SAFETY: reading through pointer; null-checked at top of function.
                 if let Err(status) = keyboard_handler.set_key_toggle_state(unsafe { key_toggle_state.read() }, hid_io) {
-                    return status;
+                    return status.into();
                 }
                 log::trace!("simple_text_in_ex_set_state: toggle state set");
                 efi::Status::SUCCESS
             })
-            .unwrap_or_else(to_status)
+            .unwrap_or_else(|error| EfiError::from(error).into())
     }
 
     // Registers a key notification callback — part of the simple_text_in_ex protocol interface.
@@ -247,14 +245,14 @@ impl SimpleTextInExFfi {
             let key_data = unsafe { key_data_ptr.read() };
             let handle = match keyboard_handler.insert_key_notify_callback(key_data, key_notification_function) {
                 Ok(handle) => handle,
-                Err(status) => return status,
+                Err(status) => return status.into(),
             };
             log::trace!("simple_text_in_ex_register_key_notify: handle=0x{:X}", handle);
             // SAFETY: writing through output pointer; null-checked at top of function.
             unsafe { notify_handle.write(handle as *mut c_void) };
             efi::Status::SUCCESS
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
     }
 
     // Unregisters a key notification callback — part of the simple_text_in_ex protocol interface.
@@ -275,10 +273,10 @@ impl SimpleTextInExFfi {
                     log::trace!("simple_text_in_ex_unregister_key_notify: handle=0x{:X}", notification_handle as usize);
                     efi::Status::SUCCESS
                 }
-                Err(status) => status,
+                Err(status) => status.into(),
             }
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
     }
 
     /// Signals `event` if a (non-partial) key is available, discarding any leading partial keys.
@@ -504,7 +502,7 @@ pub(crate) mod test {
 
         let handler = TestKeyboard::new(services);
         let result = SimpleTextInExFfi::install(services, handler.controller_ref(), &handler);
-        assert_eq!(result.err(), Some(efi::Status::UNSUPPORTED));
+        assert_eq!(result.err(), Some(EfiError::Unsupported));
     }
 
     #[test]
@@ -521,7 +519,7 @@ pub(crate) mod test {
 
         let handler = TestKeyboard::new(services);
         let result = SimpleTextInExFfi::install(services, handler.controller_ref(), &handler);
-        assert_eq!(result.err(), Some(efi::Status::UNSUPPORTED));
+        assert_eq!(result.err(), Some(EfiError::Unsupported));
         assert_eq!(CLOSED.load(Ordering::SeqCst), 1);
     }
 
@@ -542,7 +540,7 @@ pub(crate) mod test {
         let handler = TestKeyboard::new(services);
         assert_eq!(
             SimpleTextInExFfi::install(services, handler.controller_ref(), &handler).err(),
-            Some(efi::Status::UNSUPPORTED)
+            Some(EfiError::Unsupported)
         );
         assert!(handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex.is_none());
         assert_eq!(
@@ -569,7 +567,7 @@ pub(crate) mod test {
 
         let handler = TestKeyboard::new(services);
         let result = SimpleTextInExFfi::install(services, handler.controller_ref(), &handler);
-        assert_eq!(result.err(), Some(efi::Status::ACCESS_DENIED));
+        assert_eq!(result.err(), Some(EfiError::AccessDenied));
         // Both wait_for_key_ex and key_notify events are closed.
         assert_eq!(CLOSED.load(Ordering::SeqCst), 2);
     }
@@ -592,7 +590,7 @@ pub(crate) mod test {
         let handler = TestKeyboard::new(services);
         assert!(matches!(
             SimpleTextInExFfi::install(services, handler.controller_ref(), &handler),
-            Err(efi::Status::ACCESS_DENIED)
+            Err(EfiError::AccessDenied)
         ));
         assert!(handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex.is_none());
         assert!(
@@ -648,7 +646,7 @@ pub(crate) mod test {
         }
 
         let result = handler.uninstall_protocol_interfaces(test_handle(2));
-        assert_eq!(result, Err(efi::Status::ACCESS_DENIED));
+        assert_eq!(result, Err(EfiError::AccessDenied));
         assert_eq!(
             handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex,
             Some(ctx)
@@ -693,7 +691,7 @@ pub(crate) mod test {
             state.wait_for_key_ex_event = Some(test_event(0x42));
             state.key_notify_event = Some(test_event(0x99));
         }
-        assert_eq!(handler.uninstall_protocol_interfaces(test_handle(2)), Err(efi::Status::INVALID_PARAMETER));
+        assert_eq!(handler.uninstall_protocol_interfaces(test_handle(2)), Err(EfiError::InvalidParameter));
         assert!(handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex.is_none());
         assert!(
             handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event.is_none()
@@ -747,7 +745,7 @@ pub(crate) mod test {
         handler.set_layout(Some(crate::keyboard::layout::get_default_keyboard_layout()));
         let ctx = SimpleTextInExFfi::install(services, handler.controller_ref(), &handler).unwrap();
         handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex = Some(ctx);
-        assert_eq!(handler.uninstall_protocol_interfaces(test_handle(2)), Err(efi::Status::INVALID_PARAMETER));
+        assert_eq!(handler.uninstall_protocol_interfaces(test_handle(2)), Err(EfiError::InvalidParameter));
         assert!(handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex.is_none());
         assert_eq!(
             handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event,

@@ -68,8 +68,7 @@ impl ControllerDriver for UsbHidDriver {
 
     fn start(&self, context: &StartContext<'_, Self>) -> Result<Self::State, ProtocolError> {
         let usb_io = context.protocol();
-        let descriptors =
-            descriptors::read_descriptors(usb_io).map_err(|status| ProtocolError::from(EfiError::from(status)))?;
+        let descriptors = descriptors::read_descriptors(usb_io).map_err(ProtocolError::from)?;
         if descriptors.interface_descriptor.interface_sub_class == SUBCLASS_BOOT
             && let Err(status) = control_transfers::set_protocol_request(
                 usb_io,
@@ -137,7 +136,7 @@ impl ControllerDriver for UsbHidDriver {
 
     fn stop(&self, context: &StopContext<'_, Self>, state: &mut Self::State) -> Result<(), ProtocolError> {
         // ControllerDriver excludes shared controller accesses while stopping and owns the BY_DRIVER usage.
-        state.shutdown(context.protocol())
+        state.shutdown(context.protocol()).map_err(ProtocolError::from)
     }
 }
 
@@ -580,7 +579,7 @@ mod test {
                 let protocol = state.mutable.checked_lock().expect("test state lock must be available").protocol.take();
                 assert_eq!(
                     interrupt_transfers::initiate_async_interrupt_input_transfers(state, usb_io),
-                    Err(efi::Status::NOT_STARTED)
+                    Err(EfiError::NotStarted)
                 );
                 assert!(!state.mutable.checked_lock().expect("test state lock must be available").transfer_active);
                 assert!(usb.callback.get().is_none());

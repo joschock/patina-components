@@ -8,6 +8,7 @@
 //!
 use core::ffi::c_void;
 
+use patina::error::EfiError;
 use r_efi::{efi, efi::protocols::usb_io};
 
 use crate::usb_hid_defs::*;
@@ -17,7 +18,7 @@ pub fn set_protocol_request(
     usb_io_protocol: &usb_io::Protocol,
     interface_number: u8,
     protocol: u8,
-) -> Result<(), efi::Status> {
+) -> Result<(), EfiError> {
     let mut request = usb_io::DeviceRequest {
         request_type: USB_REQ_TYPE_CLASS_INTERFACE_OUT,
         request: USB_HID_SET_PROTOCOL_REQUEST,
@@ -39,7 +40,7 @@ pub fn set_protocol_request(
         )
     };
     if status != efi::Status::SUCCESS {
-        return Err(status);
+        return Err(status.into());
     }
     Ok(())
 }
@@ -52,7 +53,7 @@ pub fn usb_get_report_request(
     report_type: u8,
     report_len: u16,
     report: *mut u8,
-) -> Result<(), efi::Status> {
+) -> Result<(), EfiError> {
     let mut request = usb_io::DeviceRequest {
         request_type: USB_REQ_TYPE_CLASS_INTERFACE_IN,
         request: USB_HID_GET_REPORT_REQUEST,
@@ -74,7 +75,7 @@ pub fn usb_get_report_request(
         )
     };
     if status != efi::Status::SUCCESS {
-        return Err(status);
+        return Err(status.into());
     }
     Ok(())
 }
@@ -87,7 +88,7 @@ pub fn usb_set_report_request(
     report_type: u8,
     report_len: u16,
     report: *const u8,
-) -> Result<(), efi::Status> {
+) -> Result<(), EfiError> {
     let mut request = usb_io::DeviceRequest {
         request_type: USB_REQ_TYPE_CLASS_INTERFACE_OUT,
         request: USB_HID_SET_REPORT_REQUEST,
@@ -109,13 +110,13 @@ pub fn usb_set_report_request(
         )
     };
     if status != efi::Status::SUCCESS {
-        return Err(status);
+        return Err(status.into());
     }
     Ok(())
 }
 
 /// Sends a USB CLEAR_FEATURE(ENDPOINT_HALT) request.
-pub fn usb_clear_endpoint_halt(usb_io_protocol: &usb_io::Protocol, endpoint_address: u8) -> Result<(), efi::Status> {
+pub fn usb_clear_endpoint_halt(usb_io_protocol: &usb_io::Protocol, endpoint_address: u8) -> Result<(), EfiError> {
     let mut request = usb_io::DeviceRequest {
         request_type: USB_REQ_TYPE_STANDARD_ENDPOINT_OUT,
         request: USB_REQ_CLEAR_FEATURE,
@@ -137,7 +138,7 @@ pub fn usb_clear_endpoint_halt(usb_io_protocol: &usb_io::Protocol, endpoint_addr
         )
     };
     if status != efi::Status::SUCCESS {
-        return Err(status);
+        return Err(status.into());
     }
     Ok(())
 }
@@ -148,7 +149,7 @@ pub fn usb_get_report_descriptor(
     interface_number: u8,
     descriptor_length: u16,
     descriptor_buffer: *mut u8,
-) -> Result<(), efi::Status> {
+) -> Result<(), EfiError> {
     let mut request = usb_io::DeviceRequest {
         request_type: USB_REQ_TYPE_STANDARD_DEVICE_IN | 0x01, // Interface recipient
         request: USB_REQ_GET_DESCRIPTOR,
@@ -170,7 +171,7 @@ pub fn usb_get_report_descriptor(
         )
     };
     if status != efi::Status::SUCCESS {
-        return Err(status);
+        return Err(status.into());
     }
     Ok(())
 }
@@ -262,7 +263,7 @@ mod test {
     #[test]
     fn set_protocol_request_returns_error_on_failure() {
         let mock = make_mock(efi::Status::DEVICE_ERROR);
-        assert_eq!(set_protocol_request(&mock.protocol, 0, 0), Err(efi::Status::DEVICE_ERROR));
+        assert_eq!(set_protocol_request(&mock.protocol, 0, 0), Err(EfiError::DeviceError));
     }
 
     // ---- usb_get_report_request tests ----
@@ -288,7 +289,7 @@ mod test {
         let mut buffer = [0u8; 8];
         assert_eq!(
             usb_get_report_request(&mock.protocol, 0, 0, 0x01, 8, buffer.as_mut_ptr()),
-            Err(efi::Status::DEVICE_ERROR),
+            Err(EfiError::DeviceError),
         );
     }
 
@@ -313,10 +314,7 @@ mod test {
     fn set_report_request_returns_error_on_failure() {
         let mock = make_mock(efi::Status::DEVICE_ERROR);
         let report = [0u8; 4];
-        assert_eq!(
-            usb_set_report_request(&mock.protocol, 0, 0, 0x02, 4, report.as_ptr()),
-            Err(efi::Status::DEVICE_ERROR),
-        );
+        assert_eq!(usb_set_report_request(&mock.protocol, 0, 0, 0x02, 4, report.as_ptr()), Err(EfiError::DeviceError),);
     }
 
     // ---- usb_clear_endpoint_halt tests ----
@@ -338,7 +336,7 @@ mod test {
     #[test]
     fn clear_endpoint_halt_returns_error_on_failure() {
         let mock = make_mock(efi::Status::DEVICE_ERROR);
-        assert_eq!(usb_clear_endpoint_halt(&mock.protocol, 0x81), Err(efi::Status::DEVICE_ERROR));
+        assert_eq!(usb_clear_endpoint_halt(&mock.protocol, 0x81), Err(EfiError::DeviceError));
     }
 
     // ---- usb_get_report_descriptor tests ----
@@ -370,9 +368,6 @@ mod test {
     fn get_report_descriptor_returns_error_on_failure() {
         let mock = make_mock(efi::Status::DEVICE_ERROR);
         let mut buffer = [0u8; 64];
-        assert_eq!(
-            usb_get_report_descriptor(&mock.protocol, 0, 64, buffer.as_mut_ptr()),
-            Err(efi::Status::DEVICE_ERROR),
-        );
+        assert_eq!(usb_get_report_descriptor(&mock.protocol, 0, 64, buffer.as_mut_ptr()), Err(EfiError::DeviceError),);
     }
 }

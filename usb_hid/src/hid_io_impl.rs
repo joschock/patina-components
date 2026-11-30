@@ -80,7 +80,7 @@ unsafe extern "efiapi" fn hid_get_report_descriptor(
 
             efi::Status::SUCCESS
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
 }
 
 /// Retrieves a single report from the device via USB GET_REPORT request.
@@ -119,10 +119,10 @@ unsafe extern "efiapi" fn hid_get_report(
                 report_buffer as *mut u8,
             ) {
                 Ok(()) => efi::Status::SUCCESS,
-                Err(status) => status,
+                Err(status) => status.into(),
             }
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
 }
 
 /// Sends a single report to the device via USB SET_REPORT request.
@@ -161,10 +161,10 @@ unsafe extern "efiapi" fn hid_set_report(
                 report_buffer as *const u8,
             ) {
                 Ok(()) => efi::Status::SUCCESS,
-                Err(status) => status,
+                Err(status) => status.into(),
             }
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
 }
 
 /// Registers a callback function to receive asynchronous input reports.
@@ -210,11 +210,11 @@ unsafe extern "efiapi" fn hid_register_report_callback(
                         Ok(mut state) => state.report_callback = crate::device::ReportCallbackState::default(),
                         Err(error) => return EfiError::from(error).into(),
                     }
-                    status
+                    status.into()
                 }
             }
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
 }
 
 /// Unregisters a previously registered callback function.
@@ -257,7 +257,7 @@ unsafe extern "efiapi" fn hid_unregister_report_callback(
                 Ok(()) => {}
                 Err(status) => {
                     log::error!("USB HID: error shutting down transfers during unregister: {status:x?}");
-                    return status;
+                    return status.into();
                 }
             }
             {
@@ -271,7 +271,7 @@ unsafe extern "efiapi" fn hid_unregister_report_callback(
 
             efi::Status::SUCCESS
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
 }
 
 #[cfg(test)]
@@ -577,14 +577,17 @@ mod test {
 
     #[test]
     fn get_report_usb_error_is_propagated() {
-        let mock_usb = make_mock_usb_io(efi::Status::DEVICE_ERROR, efi::Status::SUCCESS);
-        let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = device.hid_io();
-        let mut buffer = [0u8; 8];
-        // SAFETY: device is a valid UsbHidDevice.
-        let status =
-            unsafe { hid_get_report(hid_io_ptr, 0, HidReportType::InputReport, 8, buffer.as_mut_ptr() as *mut c_void) };
-        assert_eq!(status, efi::Status::DEVICE_ERROR);
+        for expected in [efi::Status::DEVICE_ERROR, efi::Status::ACCESS_DENIED, efi::Status::WARN_UNKNOWN_GLYPH] {
+            let mock_usb = make_mock_usb_io(expected, efi::Status::SUCCESS);
+            let device = make_device(&mock_usb, vec![0x05]);
+            let hid_io_ptr = device.hid_io();
+            let mut buffer = [0u8; 8];
+            // SAFETY: device is a valid UsbHidDevice.
+            let status = unsafe {
+                hid_get_report(hid_io_ptr, 0, HidReportType::InputReport, 8, buffer.as_mut_ptr() as *mut c_void)
+            };
+            assert_eq!(status, expected);
+        }
     }
 
     // ---- set_report tests ----
@@ -680,14 +683,17 @@ mod test {
 
     #[test]
     fn set_report_usb_error_is_propagated() {
-        let mock_usb = make_mock_usb_io(efi::Status::DEVICE_ERROR, efi::Status::SUCCESS);
-        let device = make_device(&mock_usb, vec![0x05]);
-        let hid_io_ptr = device.hid_io();
-        let buffer = [0x01u8; 8];
-        // SAFETY: device is a valid UsbHidDevice.
-        let status =
-            unsafe { hid_set_report(hid_io_ptr, 0, HidReportType::OutputReport, 8, buffer.as_ptr() as *mut c_void) };
-        assert_eq!(status, efi::Status::DEVICE_ERROR);
+        for expected in [efi::Status::DEVICE_ERROR, efi::Status::ACCESS_DENIED, efi::Status::WARN_UNKNOWN_GLYPH] {
+            let mock_usb = make_mock_usb_io(expected, efi::Status::SUCCESS);
+            let device = make_device(&mock_usb, vec![0x05]);
+            let hid_io_ptr = device.hid_io();
+            let buffer = [0x01u8; 8];
+            // SAFETY: device is a valid UsbHidDevice.
+            let status = unsafe {
+                hid_set_report(hid_io_ptr, 0, HidReportType::OutputReport, 8, buffer.as_ptr() as *mut c_void)
+            };
+            assert_eq!(status, expected);
+        }
     }
 
     // ---- register_report_callback tests ----

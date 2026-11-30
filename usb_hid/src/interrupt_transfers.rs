@@ -52,13 +52,13 @@ pub(crate) fn recovery_timer_notify(device: &UsbHidControllerState, usb_io: &usb
 pub fn initiate_async_interrupt_input_transfers(
     device: &UsbHidControllerState,
     usb_io: &usb_io::Protocol,
-) -> Result<(), efi::Status> {
+) -> Result<(), EfiError> {
     let context = {
-        let mut state = device.mutable.checked_lock().map_err(|error| efi::Status::from(EfiError::from(error)))?;
+        let mut state = device.mutable.checked_lock()?;
         if state.transfer_active {
-            return Err(efi::Status::ALREADY_STARTED);
+            return Err(EfiError::AlreadyStarted);
         }
-        let protocol = state.protocol.as_ref().ok_or(efi::Status::NOT_STARTED)?;
+        let protocol = state.protocol.as_ref().ok_or(EfiError::NotStarted)?;
         let context = (protocol.interface() as *const UsbHidDevice).cast_mut().cast();
         state.transfer_active = true;
         context
@@ -76,9 +76,8 @@ pub fn initiate_async_interrupt_input_transfers(
         )
     };
     if status != efi::Status::SUCCESS {
-        device.mutable.checked_lock().map_err(|error| efi::Status::from(EfiError::from(error)))?.transfer_active =
-            false;
-        return Err(status);
+        device.mutable.checked_lock()?.transfer_active = false;
+        return Err(status.into());
     }
 
     Ok(())
@@ -88,7 +87,7 @@ pub fn initiate_async_interrupt_input_transfers(
 pub fn shutdown_async_interrupt_input_transfers(
     device: &UsbHidControllerState,
     usb_io: &usb_io::Protocol,
-) -> Result<(), efi::Status> {
+) -> Result<(), EfiError> {
     // Cancel the async interrupt transfer.
     // SAFETY: the caller holds the USB IO usage; cancellation parameters are valid.
     let status = unsafe {
@@ -104,9 +103,9 @@ pub fn shutdown_async_interrupt_input_transfers(
     };
     if status != efi::Status::SUCCESS && status != efi::Status::NOT_FOUND {
         log::warn!("USB HID: unexpected error shutting down async transfer: {status:x?}");
-        return Err(status);
+        return Err(status.into());
     }
-    device.mutable.checked_lock().map_err(|error| efi::Status::from(EfiError::from(error)))?.transfer_active = false;
+    device.mutable.checked_lock()?.transfer_active = false;
 
     Ok(())
 }
@@ -126,7 +125,8 @@ unsafe extern "efiapi" fn on_report_interrupt_complete(
     let device = unsafe { &*UsbHidDevice::from_hid_io_protocol(context.cast()) };
     device
         .with_controller(|device, usb_io| complete_report(device, usb_io, data, data_length, result))
-        .unwrap_or_else(|status| status)
+        .and_then(|result| result)
+        .map_or_else(efi::Status::from, |()| efi::Status::SUCCESS)
 }
 
 fn complete_report(
@@ -135,13 +135,10 @@ fn complete_report(
     data: *mut c_void,
     data_length: usize,
     result: u32,
-) -> efi::Status {
-    let unregistering = match device.mutable.checked_lock() {
-        Ok(state) => state.unregistering,
-        Err(error) => return EfiError::from(error).into(),
-    };
+) -> Result<(), EfiError> {
+    let unregistering = device.mutable.checked_lock()?.unregistering;
     if unregistering {
-        return efi::Status::SUCCESS;
+        return Ok(());
     }
 
     if result != usb_io::NOERROR {
@@ -154,39 +151,33 @@ fn complete_report(
         }
 
         if shutdown_async_interrupt_input_transfers(device, usb_io).is_err() {
-            return efi::Status::DEVICE_ERROR;
+            return Err(EfiError::DeviceError);
         }
 
         // Arm the recovery timer for delayed re-submission.
-        let recovery_event = match device.mutable.checked_lock() {
-            Ok(state) => state.recovery_event,
-            Err(error) => return EfiError::from(error).into(),
-        };
+        let recovery_event = device.mutable.checked_lock()?.recovery_event;
         if let Some(event) = recovery_event {
             let _ = device.services.timers.set_timer(event, TimerType::Relative(RECOVERY_DELAY));
         }
 
-        return efi::Status::DEVICE_ERROR;
+        return Err(EfiError::DeviceError);
     }
 
     if data_length > u16::MAX as usize {
-        return efi::Status::DEVICE_ERROR;
+        return Err(EfiError::DeviceError);
     }
 
     if data_length == 0 || data.is_null() {
-        return efi::Status::SUCCESS;
+        return Ok(());
     }
 
-    let report_callback = match device.mutable.checked_lock() {
-        Ok(state) => state.report_callback,
-        Err(error) => return EfiError::from(error).into(),
-    };
+    let report_callback = device.mutable.checked_lock()?.report_callback;
     if let Some(callback) = report_callback.callback {
         // SAFETY: callback was registered via HidIo protocol; data and context are valid.
         unsafe { callback(data_length as u16, data, report_callback.context) };
     }
 
-    efi::Status::SUCCESS
+    Ok(())
 }
 
 #[cfg(test)]
@@ -298,7 +289,7 @@ mod test {
     fn initiate_transfers_returns_error_on_failure() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::DEVICE_ERROR);
         let device = make_device(&mock_usb);
-        assert_eq!(device.with_protocol(initiate_async_interrupt_input_transfers), Err(efi::Status::DEVICE_ERROR),);
+        assert_eq!(device.with_protocol(initiate_async_interrupt_input_transfers), Err(EfiError::DeviceError),);
     }
 
     // ---- shutdown tests ----
@@ -322,7 +313,7 @@ mod test {
     fn shutdown_transfers_propagates_unexpected_error() {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::DEVICE_ERROR);
         let device = make_device(&mock_usb);
-        assert_eq!(device.with_protocol(shutdown_async_interrupt_input_transfers), Err(efi::Status::DEVICE_ERROR));
+        assert_eq!(device.with_protocol(shutdown_async_interrupt_input_transfers), Err(EfiError::DeviceError));
     }
 
     // ---- on_report_interrupt_complete tests ----

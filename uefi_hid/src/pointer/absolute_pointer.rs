@@ -26,7 +26,8 @@ use super::{
     AXIS_RESOLUTION, BUTTON_MAX, BUTTON_MIN, DIGITIZER_SWITCH_MAX, DIGITIZER_SWITCH_MIN, GENERIC_DESKTOP_WHEEL,
     GENERIC_DESKTOP_X, GENERIC_DESKTOP_Y, GENERIC_DESKTOP_Z, PointerHidHandler, PointerProcessor, with_pointer,
 };
-use crate::{HidServices, to_status};
+use crate::HidServices;
+use patina::error::EfiError;
 
 /// FFI context. Entry points resolve the ControllerDriver-owned handler through the controller reference.
 /// Its mutable input state is protected by a TPL_NOTIFY mutex.
@@ -59,13 +60,10 @@ impl AbsolutePointerFfi {
         controller_ref: ControllerStateRef<crate::hid::HidDriver>,
         pointer_handler: &PointerHidHandler,
         mode: protocols::absolute_pointer::Mode,
-    ) -> Result<NonNull<Self>, efi::Status> {
-        let wait_for_input_event = services
-            .events
-            .on_wait_event(Tpl::Notify, move |event| {
-                Self::signal_if_input_available(services, controller_ref, event);
-            })
-            .map_err(to_status)?;
+    ) -> Result<NonNull<Self>, EfiError> {
+        let wait_for_input_event = services.events.on_wait_event(Tpl::Notify, move |event| {
+            Self::signal_if_input_available(services, controller_ref, event);
+        })?;
 
         let pointer_ctx = NonNull::new(Box::into_raw(Box::new(AbsolutePointerFfi {
             absolute_pointer: protocols::absolute_pointer::Protocol {
@@ -89,12 +87,12 @@ impl AbsolutePointerFfi {
             Err(error) => {
                 if let Err(error) = services.events.close_event(wait_for_input_event) {
                     log::error!("Failed to close wait_for_input after install failure: {:?}", error);
-                    pointer_handler.state.checked_lock().map_err(to_status)?.absolute_pointer = Some(pointer_ctx);
+                    pointer_handler.state.checked_lock()?.absolute_pointer = Some(pointer_ctx);
                 } else {
                     // SAFETY: pointer_ctx was not published and its event is closed.
                     drop(unsafe { Box::from_raw(pointer_ctx.as_ptr()) });
                 }
-                Err(to_status(error))
+                Err(EfiError::from(error))
             }
         }
     }
@@ -143,7 +141,7 @@ impl AbsolutePointerFfi {
         services: HidServices,
         controller: Handle,
         pointer_ctx: NonNull<Self>,
-    ) -> Result<(), efi::Status> {
+    ) -> Result<(), EfiError> {
         let interface = ProtocolPtr::from_raw(pointer_ctx.as_ptr().cast()).expect("NonNull pointers are non-null");
         if let Err(error) = services.protocols.uninstall_interface(
             controller,
@@ -153,7 +151,7 @@ impl AbsolutePointerFfi {
         {
             log::error!("Failed to uninstall absolute_pointer interface: {:?}", error);
             // The protocol is still installed, so the context stays allocated for retry.
-            return Err(to_status(error));
+            return Err(EfiError::from(error));
         }
 
         // SAFETY: pointer_ctx remains allocated until its event is closed.
@@ -163,7 +161,7 @@ impl AbsolutePointerFfi {
         {
             log::error!("Failed to close absolute_pointer.wait_for_input event: {:?}", error);
             // Retain the context's event handle for retry.
-            return Err(to_status(error));
+            return Err(EfiError::from(error));
         }
 
         // SAFETY: the protocol is uninstalled and its event is closed, so no shared accesses remain.
@@ -207,11 +205,11 @@ impl AbsolutePointerFfi {
         with_pointer(context.controller_ref, |pointer_handler| {
             match pointer_handler.state.checked_lock() {
                 Ok(mut state) => state.reset(),
-                Err(error) => return to_status(error),
+                Err(error) => return EfiError::from(error).into(),
             }
             efi::Status::SUCCESS
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
     }
 
     // Returns the current pointer state — part of the absolute_pointer protocol interface.
@@ -229,7 +227,7 @@ impl AbsolutePointerFfi {
         with_pointer(context.controller_ref, |pointer_handler| {
             let mut handler_state = match pointer_handler.state.checked_lock() {
                 Ok(state) => state,
-                Err(error) => return to_status(error),
+                Err(error) => return EfiError::from(error).into(),
             };
             let pointer_state = &mut handler_state.processor;
             if pointer_state.state_changed {
@@ -243,7 +241,7 @@ impl AbsolutePointerFfi {
                 efi::Status::NOT_READY
             }
         })
-        .unwrap_or_else(|status| status)
+        .unwrap_or_else(efi::Status::from)
     }
 }
 
@@ -644,7 +642,7 @@ mod test {
             &handler,
             handler.initialize_mode().unwrap(),
         );
-        assert_eq!(result.err(), Some(efi::Status::UNSUPPORTED));
+        assert_eq!(result.err(), Some(EfiError::Unsupported));
     }
 
     #[test]
@@ -666,7 +664,7 @@ mod test {
             &handler,
             handler.initialize_mode().unwrap(),
         );
-        assert_eq!(result.err(), Some(efi::Status::ACCESS_DENIED));
+        assert_eq!(result.err(), Some(EfiError::AccessDenied));
         assert_eq!(CLOSED.load(Ordering::SeqCst), 1);
     }
 
@@ -688,12 +686,12 @@ mod test {
             &handler,
             handler.initialize_mode().unwrap(),
         );
-        assert_eq!(result.err(), Some(efi::Status::ACCESS_DENIED));
+        assert_eq!(result.err(), Some(EfiError::AccessDenied));
         let context =
             handler.state.checked_lock().expect("test state lock must be available").absolute_pointer.unwrap();
         // SAFETY: failed cleanup keeps the context and its owned mode allocated.
         assert!(!unsafe { context.as_ref() }.absolute_pointer.mode.is_null());
-        assert_eq!(handler.shutdown(test_handle(2)), Err(efi::Status::INVALID_PARAMETER));
+        assert_eq!(handler.shutdown(test_handle(2)), Err(EfiError::InvalidParameter));
         assert_eq!(
             handler.state.checked_lock().expect("test state lock must be available").absolute_pointer,
             Some(context)
@@ -736,7 +734,7 @@ mod test {
         let ctx = leaked_context(services, &handler);
 
         let result = AbsolutePointerFfi::uninstall(services, test_handle(0x2), ctx);
-        assert_eq!(result, Err(efi::Status::ACCESS_DENIED));
+        assert_eq!(result, Err(EfiError::AccessDenied));
 
         // SAFETY: ctx points to the still-live leaked context (uninstall failed).
         assert_eq!(unsafe { ctx.as_ref() }.controller_ref.controller(), handler.controller_ref().controller());
@@ -756,6 +754,6 @@ mod test {
         let ctx = leaked_context(services, &handler);
 
         let result = AbsolutePointerFfi::uninstall(services, test_handle(0x2), ctx);
-        assert_eq!(result, Err(efi::Status::INVALID_PARAMETER));
+        assert_eq!(result, Err(EfiError::InvalidParameter));
     }
 }

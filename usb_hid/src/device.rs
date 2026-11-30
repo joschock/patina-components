@@ -17,7 +17,7 @@ use patina::{
         uefi_services::{
             controller_driver::ControllerStateRef,
             event::{Event, EventServices},
-            protocol::{InstalledProtocol, ProtocolError, ProtocolServices, ProtocolServicesExt},
+            protocol::{InstalledProtocol, ProtocolServices, ProtocolServicesExt},
             timer_event::{TimerEventServices, TimerType},
             tpl::TplServices,
         },
@@ -86,51 +86,38 @@ pub struct UsbHidControllerState {
 }
 
 impl UsbHidControllerState {
-    pub(crate) fn shutdown(&self, usb_io: &usb_io::Protocol) -> Result<(), ProtocolError> {
-        if self.mutable.checked_lock().map_err(|error| ProtocolError::from(EfiError::from(error)))?.transfer_active {
-            crate::interrupt_transfers::shutdown_async_interrupt_input_transfers(self, usb_io)
-                .map_err(|status| ProtocolError::from(EfiError::from(status)))?;
+    pub(crate) fn shutdown(&self, usb_io: &usb_io::Protocol) -> Result<(), EfiError> {
+        if self.mutable.checked_lock()?.transfer_active {
+            crate::interrupt_transfers::shutdown_async_interrupt_input_transfers(self, usb_io)?;
         }
         self.release_resources()
     }
 
-    fn release_resources(&self) -> Result<(), ProtocolError> {
+    fn release_resources(&self) -> Result<(), EfiError> {
         // Never reclaim callback targets while a transfer may still reference them.
-        if self.mutable.checked_lock().map_err(|error| ProtocolError::from(EfiError::from(error)))?.transfer_active {
-            return Err(ProtocolError::AccessDenied);
+        if self.mutable.checked_lock()?.transfer_active {
+            return Err(EfiError::AccessDenied);
         }
-        let event = self
-            .mutable
-            .checked_lock()
-            .map_err(|error| ProtocolError::from(EfiError::from(error)))?
-            .recovery_event
-            .take();
+        let event = self.mutable.checked_lock()?.recovery_event.take();
         if let Some(event) = event {
             let cleanup = self
                 .services
                 .timers
                 .set_timer(event, TimerType::Cancel)
-                .map_err(|error| ProtocolError::from(EfiError::from(error)))
-                .and_then(|_| {
-                    self.services.events.close_event(event).map_err(|error| ProtocolError::from(EfiError::from(error)))
-                });
+                .map_err(EfiError::from)
+                .and_then(|_| self.services.events.close_event(event).map_err(EfiError::from));
             if let Err(error) = cleanup {
-                self.mutable
-                    .checked_lock()
-                    .map_err(|error| ProtocolError::from(EfiError::from(error)))?
-                    .recovery_event = Some(event);
+                self.mutable.checked_lock()?.recovery_event = Some(event);
                 return Err(error);
             }
         }
-        let protocol =
-            self.mutable.checked_lock().map_err(|error| ProtocolError::from(EfiError::from(error)))?.protocol.take();
+        let protocol = self.mutable.checked_lock()?.protocol.take();
         if let Some(protocol) = protocol {
             match self.services.protocols.uninstall_protocol(protocol) {
                 Ok(protocol) => drop(protocol),
                 Err((error, protocol)) => {
-                    self.mutable.checked_lock().map_err(|error| ProtocolError::from(EfiError::from(error)))?.protocol =
-                        Some(protocol);
-                    return Err(error);
+                    self.mutable.checked_lock()?.protocol = Some(protocol);
+                    return Err(error.into());
                 }
             }
         }
@@ -147,8 +134,8 @@ impl UsbHidDevice {
     pub(crate) fn with_controller<R>(
         &self,
         operation: impl FnOnce(&UsbHidControllerState, &usb_io::Protocol) -> R,
-    ) -> Result<R, r_efi::efi::Status> {
-        self.controller_ref.with_shared_protocol(operation).map_err(|error| patina::error::EfiError::from(error).into())
+    ) -> Result<R, EfiError> {
+        self.controller_ref.with_shared_protocol(operation).map_err(EfiError::from)
     }
 
     /// Recovers a raw pointer to the `UsbHidDevice` from a pointer to its `hid_io` field.
