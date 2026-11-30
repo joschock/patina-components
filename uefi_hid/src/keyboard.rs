@@ -1746,7 +1746,7 @@ pub(crate) mod test {
     }
 
     extern "efiapi" fn dummy_callback2(_key: *mut protocols::simple_text_input_ex::KeyData) -> efi::Status {
-        efi::Status::SUCCESS
+        efi::Status::NOT_READY
     }
 
     // --- handle_variable_key tests ---

@@ -277,7 +277,7 @@ unsafe extern "efiapi" fn hid_unregister_report_callback(
 #[cfg(test)]
 mod test {
     use super::*;
-    use alloc::{vec, vec::Vec};
+    use alloc::{boxed::Box, vec, vec::Vec};
     use core::cell::Cell;
 
     use r_efi::efi::protocols::usb_io;
@@ -293,7 +293,8 @@ mod test {
         protocol: usb_io::Protocol,
         control_transfer_status: efi::Status,
         async_transfer_status: efi::Status,
-        control_call_count: Cell<usize>,
+        // Keep callback writes outside the allocation borrowed as an immutable protocol.
+        control_call_count: Box<Cell<usize>>,
     }
 
     impl MockUsbIo {
@@ -347,7 +348,7 @@ mod test {
             protocol,
             control_transfer_status: control_status,
             async_transfer_status: async_status,
-            control_call_count: Cell::new(0),
+            control_call_count: Box::new(Cell::new(0)),
         }
     }
 
@@ -369,6 +370,7 @@ mod test {
         _report_buffer: *mut c_void,
         _context: *mut c_void,
     ) {
+        panic!("unregistered callback must not be invoked");
     }
 
     // Deliberately violate the locking invariant; checked_lock asserts this failure in debug builds.

@@ -23,6 +23,7 @@ pub mod pointer;
 #[cfg(test)]
 pub(crate) mod test_stubs;
 
+#[cfg(any(test, feature = "ctrl-alt-del"))]
 use r_efi::efi;
 
 use patina::{

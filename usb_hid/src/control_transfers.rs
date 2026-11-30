@@ -179,6 +179,7 @@ pub fn usb_get_report_descriptor(
 #[cfg(test)]
 mod test {
     use super::*;
+    use alloc::boxed::Box;
     use core::cell::Cell;
 
     // ---- Mock USB IO ----
@@ -201,7 +202,8 @@ mod test {
     struct MockUsbIo {
         protocol: usb_io::Protocol,
         status: efi::Status,
-        captured: Cell<CapturedRequest>,
+        // Keep callback writes outside the allocation borrowed as an immutable protocol.
+        captured: Box<Cell<CapturedRequest>>,
     }
 
     impl MockUsbIo {
@@ -241,7 +243,7 @@ mod test {
     fn make_mock(status: efi::Status) -> MockUsbIo {
         let mut protocol = crate::test_stubs::usb_io_stub();
         protocol.control_transfer = mock_control_transfer;
-        MockUsbIo { protocol, status, captured: Cell::new(CapturedRequest::default()) }
+        MockUsbIo { protocol, status, captured: Box::new(Cell::new(CapturedRequest::default())) }
     }
 
     // ---- set_protocol_request tests ----
