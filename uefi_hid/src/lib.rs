@@ -47,7 +47,7 @@ use patina::uefi::runtime_services::StandardRuntimeServices;
 
 /// Global pointer to UEFI Runtime Services, used by the Ctrl-Alt-Del reset callback.
 #[cfg(feature = "ctrl-alt-del")]
-pub static RUNTIME_SERVICES: AtomicPtr<efi::RuntimeServices> = AtomicPtr::new(core::ptr::null_mut());
+pub(crate) static RUNTIME_SERVICES: AtomicPtr<efi::RuntimeServices> = AtomicPtr::new(core::ptr::null_mut());
 
 /// The set of UEFI services used by the HID driver and its keyboard and pointer handlers.
 #[derive(Clone, Copy)]
@@ -71,27 +71,16 @@ pub struct UefiHidComponent;
 
 #[component]
 impl UefiHidComponent {
-    #[cfg(feature = "ctrl-alt-del")]
     fn entry_point(
         self,
         protocols: Service<dyn ProtocolServices>,
         events: Service<dyn EventServices>,
         timers: Service<dyn TimerEventServices>,
         tpl: Service<dyn TplServices>,
-        runtime_services: StandardRuntimeServices,
+        #[cfg(feature = "ctrl-alt-del")] runtime_services: StandardRuntimeServices,
     ) -> Result<()> {
+        #[cfg(feature = "ctrl-alt-del")]
         RUNTIME_SERVICES.store(runtime_services.as_mut_ptr(), core::sync::atomic::Ordering::SeqCst);
-        install_hid_driver_binding(HidServices { protocols, events, timers, tpl })
-    }
-
-    #[cfg(not(feature = "ctrl-alt-del"))]
-    fn entry_point(
-        self,
-        protocols: Service<dyn ProtocolServices>,
-        events: Service<dyn EventServices>,
-        timers: Service<dyn TimerEventServices>,
-        tpl: Service<dyn TplServices>,
-    ) -> Result<()> {
         install_hid_driver_binding(HidServices { protocols, events, timers, tpl })
     }
 }
