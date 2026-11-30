@@ -74,7 +74,7 @@ impl SimpleTextInFfi {
             Err(error) => {
                 if let Err(error) = services.events.close_event(wait_for_key_event) {
                     log::error!("Failed to close wait_for_key after install failure: {:?}", error);
-                    handler.state.lock().simple_text_in = Some(ctx);
+                    handler.state.checked_lock().map_err(to_status)?.simple_text_in = Some(ctx);
                 } else {
                     // SAFETY: ctx was not published and its event is closed.
                     drop(unsafe { Box::from_raw(ctx.as_ptr()) });
@@ -123,7 +123,9 @@ impl SimpleTextInFfi {
         let context = unsafe { (this as *const Self).as_ref() };
         let Some(context) = context else { return efi::Status::INVALID_PARAMETER };
         with_keyboard(context.controller_ref, |keyboard| {
-            keyboard.reset(extended_verification.into());
+            if let Err(status) = keyboard.reset(extended_verification.into()) {
+                return status;
+            }
             log::trace!("simple_text_in_reset: extended_verification={:?}", bool::from(extended_verification));
             efi::Status::SUCCESS
         })
@@ -144,7 +146,10 @@ impl SimpleTextInFfi {
             return efi::Status::INVALID_PARAMETER;
         };
         with_keyboard(context.controller_ref, |keyboard_handler| {
-            let mut state = keyboard_handler.state.lock();
+            let mut state = match keyboard_handler.state.checked_lock() {
+                Ok(state) => state,
+                Err(error) => return to_status(error),
+            };
             let kq = &mut state.key_queue;
             while let Some(mut key_data) = kq.pop_key() {
                 // skip partials
@@ -189,7 +194,13 @@ impl SimpleTextInFfi {
         event: Event,
     ) {
         let _ = with_keyboard(controller, |keyboard_handler| {
-            let mut state = keyboard_handler.state.lock();
+            let mut state = match keyboard_handler.state.checked_lock() {
+                Ok(state) => state,
+                Err(error) => {
+                    log::error!("Cannot check wait_for_key: {error}");
+                    return;
+                }
+            };
             let kq = &mut state.key_queue;
             while let Some(key_data) = kq.peek_key() {
                 if key_data.key.unicode_char == 0 && key_data.key.scan_code == 0 {
@@ -287,12 +298,13 @@ pub(crate) mod test {
         assert_eq!(signals.get(), 0);
         handler
             .state
-            .lock()
+            .checked_lock()
+            .expect("test state lock must be available")
             .key_queue
             .keystroke(Usage::from(0x00070028u32), super::super::key_queue::KeyAction::KeyDown);
         notify(test_event(0x42));
         assert_eq!(signals.get(), 1);
-        handler.pop_key();
+        handler.pop_key().unwrap();
         notify(test_event(0x42));
         assert_eq!(signals.get(), 1);
         drop(notify);
@@ -481,7 +493,7 @@ pub(crate) mod test {
         let handler = TestKeyboard::new(boot_services);
 
         {
-            let mut state = handler.state.lock();
+            let mut state = handler.state.checked_lock().expect("test state lock must be available");
             let kq = &mut state.key_queue;
             kq.set_layout(Some(crate::keyboard::layout::get_default_keyboard_layout()));
             kq.keystroke(Usage::from(0x00070028u32), super::super::key_queue::KeyAction::KeyDown);
@@ -521,7 +533,7 @@ pub(crate) mod test {
         let handler = TestKeyboard::new(boot_services);
 
         {
-            let mut state = handler.state.lock();
+            let mut state = handler.state.checked_lock().expect("test state lock must be available");
             let kq = &mut state.key_queue;
             kq.set_layout(Some(crate::keyboard::layout::get_default_keyboard_layout()));
             // Enable partial key support so modifier keys are enqueued.
@@ -561,7 +573,7 @@ pub(crate) mod test {
         let handler = TestKeyboard::new(services);
 
         {
-            let mut state = handler.state.lock();
+            let mut state = handler.state.checked_lock().expect("test state lock must be available");
             let kq = &mut state.key_queue;
             kq.set_layout(Some(crate::keyboard::layout::get_default_keyboard_layout()));
             kq.keystroke(Usage::from(0x00070028u32), super::super::key_queue::KeyAction::KeyDown);
@@ -591,7 +603,7 @@ pub(crate) mod test {
         let handler = TestKeyboard::new(services);
 
         {
-            let mut state = handler.state.lock();
+            let mut state = handler.state.checked_lock().expect("test state lock must be available");
             let kq = &mut state.key_queue;
             kq.set_layout(Some(crate::keyboard::layout::get_default_keyboard_layout()));
             // Enable partial key support so modifier keys are enqueued.

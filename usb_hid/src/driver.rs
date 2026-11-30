@@ -96,7 +96,15 @@ impl ControllerDriver for UsbHidDriver {
                 let _ = controller.with_shared_protocol(interrupt_transfers::recovery_timer_notify);
             })
             .map_err(|error| ProtocolError::from(EfiError::from(error)))?;
-        state.mutable.lock().recovery_event = Some(event);
+        match state.mutable.checked_lock() {
+            Ok(mut mutable) => mutable.recovery_event = Some(event),
+            Err(error) => {
+                if let Err(cleanup_error) = self.services.events.close_event(event) {
+                    log::error!("USB HID: failed to close recovery event after state lock failure: {cleanup_error:?}");
+                }
+                return Err(ProtocolError::from(EfiError::from(error)));
+            }
+        }
         let protocol = match self.services.protocols.install_protocol_owned(
             Some(context.controller()),
             Box::new(UsbHidDevice { hid_io: hid_io_impl::new_hid_io_protocol(), controller_ref: controller }),
@@ -111,7 +119,19 @@ impl ControllerDriver for UsbHidDriver {
                 return Err(error);
             }
         };
-        state.mutable.lock().protocol = Some(protocol);
+        match state.mutable.checked_lock() {
+            Ok(mut mutable) => mutable.protocol = Some(protocol),
+            Err(error) => {
+                if let Err((cleanup_error, _protocol)) = self.services.protocols.uninstall_protocol(protocol) {
+                    log::error!("USB HID: failed to uninstall protocol after state lock failure: {cleanup_error:?}");
+                }
+                // Start has not published state, so close the known event without reacquiring its failed lock.
+                if let Err(cleanup_error) = self.services.events.close_event(event) {
+                    log::error!("USB HID: failed to close recovery event after state lock failure: {cleanup_error:?}");
+                }
+                return Err(ProtocolError::from(EfiError::from(error)));
+            }
+        }
         Ok(state)
     }
 
@@ -525,8 +545,10 @@ mod test {
         harness
             .driver
             .with_shared_state(handle(2), |state| {
-                assert!(state.mutable.lock().protocol.is_some());
-                assert!(state.mutable.lock().recovery_event.is_some());
+                assert!(state.mutable.checked_lock().expect("test state lock must be available").protocol.is_some());
+                assert!(
+                    state.mutable.checked_lock().expect("test state lock must be available").recovery_event.is_some()
+                );
             })
             .unwrap();
         assert_eq!(harness.stop(), efi::Status::SUCCESS);
@@ -555,14 +577,14 @@ mod test {
         harness
             .driver
             .with_shared_controller(handle(2), |state, usb_io| {
-                let protocol = state.mutable.lock().protocol.take();
+                let protocol = state.mutable.checked_lock().expect("test state lock must be available").protocol.take();
                 assert_eq!(
                     interrupt_transfers::initiate_async_interrupt_input_transfers(state, usb_io),
                     Err(efi::Status::NOT_STARTED)
                 );
-                assert!(!state.mutable.lock().transfer_active);
+                assert!(!state.mutable.checked_lock().expect("test state lock must be available").transfer_active);
                 assert!(usb.callback.get().is_none());
-                state.mutable.lock().protocol = protocol;
+                state.mutable.checked_lock().expect("test state lock must be available").protocol = protocol;
             })
             .unwrap();
         assert_eq!(harness.stop(), efi::Status::SUCCESS);

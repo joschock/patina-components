@@ -103,8 +103,6 @@ struct ReportQueue {
 #[derive(Default)]
 struct ReportQueueState {
     queue: Vec<Vec<u8>>,
-    /// Keeps reentrant notifications from dispatching another batch before the current one finishes.
-    dispatching: bool,
     /// TPL_CALLBACK event that drains the queue and dispatches reports to the receivers.
     process_queue_event: Option<Event>,
     /// Suppresses incoming reports from the beginning of teardown, including failed cleanup attempts.
@@ -126,12 +124,18 @@ impl ReportQueue {
     /// Removes and returns all pending reports.
     #[cfg(test)]
     fn take_reports(&self) -> Vec<Vec<u8>> {
-        core::mem::take(&mut self.state.lock().queue)
+        core::mem::take(&mut self.state.checked_lock().expect("test state lock must be available").queue)
     }
 
     fn enqueue_report(&self, report: &[u8]) {
         let event = {
-            let mut state = self.state.lock();
+            let mut state = match self.state.checked_lock() {
+                Ok(state) => state,
+                Err(error) => {
+                    log::error!("UEFI HID: cannot enqueue report: {error}");
+                    return;
+                }
+            };
             if state.shutting_down {
                 return;
             }
@@ -145,18 +149,28 @@ impl ReportQueue {
 
     fn process_reports(&self, hid_io: &dyn HidIo) {
         let mut reports = {
-            let mut state = self.state.lock();
-            if state.shutting_down || state.dispatching {
+            let mut state = match self.state.checked_lock() {
+                Ok(state) => state,
+                Err(error) => {
+                    log::error!("UEFI HID: cannot start report dispatch: {error}");
+                    return;
+                }
+            };
+            if state.shutting_down {
                 return;
             }
-            state.dispatching = true;
             core::mem::take(&mut state.queue)
         };
         loop {
             dispatch_reports(&reports, &self.receivers, hid_io);
-            let mut state = self.state.lock();
+            let mut state = match self.state.checked_lock() {
+                Ok(state) => state,
+                Err(error) => {
+                    log::error!("UEFI HID: cannot finish report dispatch: {error}");
+                    return;
+                }
+            };
             if state.shutting_down || state.queue.is_empty() {
-                state.dispatching = false;
                 break;
             }
             reports = core::mem::take(&mut state.queue);
@@ -192,7 +206,14 @@ pub struct UefiHidIo {
 
 impl UefiHidIo {
     pub(crate) fn receiver<T: Any>(&self) -> Option<&T> {
-        if self.report_queue.state.lock().shutting_down {
+        let shutting_down = match self.report_queue.state.checked_lock() {
+            Ok(state) => state.shutting_down,
+            Err(error) => {
+                log::error!("UEFI HID: cannot resolve report receiver: {error}");
+                return None;
+            }
+        };
+        if shutting_down {
             return None;
         }
         self.report_queue.receivers.iter().find_map(|receiver| (receiver.as_ref() as &dyn Any).downcast_ref())
@@ -220,8 +241,21 @@ impl UefiHidIo {
                 let _ = controller.with_shared_protocol(|state, hid_io| state.report_queue.process_reports(hid_io));
             };
             let event = services.events.on_event(ServiceTpl::Callback, notify).map_err(crate::to_status)?;
-            device.report_queue.state.lock().process_queue_event = Some(event);
-            device.report_queue.state.lock().callback_registered = true;
+            {
+                let mut state = match device.report_queue.state.checked_lock() {
+                    Ok(state) => state,
+                    Err(error) => {
+                        if let Err(cleanup_error) = services.events.close_event(event) {
+                            log::error!(
+                                "UEFI HID: failed to close drain event after state lock failure: {cleanup_error:?}"
+                            );
+                        }
+                        return Err(crate::to_status(error));
+                    }
+                };
+                state.process_queue_event = Some(event);
+                state.callback_registered = true;
+            }
             // SAFETY: the controller owns this stable queue until callbacks are revoked or it is retained.
             let status = unsafe {
                 (hid_io.register_report_callback)(
@@ -263,7 +297,14 @@ impl UefiHidIo {
             unsafe { (context as *const ReportQueue).as_ref() }.expect("null report_callback context").controller;
         let _ = controller.with_shared(|state| {
             let report_queue = &**state.report_queue;
-            if report_queue.state.lock().shutting_down {
+            let shutting_down = match report_queue.state.checked_lock() {
+                Ok(state) => state.shutting_down,
+                Err(error) => {
+                    log::error!("UEFI HID: cannot receive report: {error}");
+                    return;
+                }
+            };
+            if shutting_down {
                 return;
             }
             // SAFETY: the producer supplies a buffer valid for the reported length.
@@ -276,25 +317,27 @@ impl UefiHidIo {
 impl UefiHidIo {
     pub(crate) fn shutdown(&self, hid_io: &HidIoProtocol) -> Result<(), efi::Status> {
         {
-            let mut state = self.report_queue.state.lock();
+            let mut state = self.report_queue.state.checked_lock().map_err(crate::to_status)?;
             if state.shutdown_complete {
                 return Ok(());
             }
             state.shutting_down = true;
         }
-        let registered = self.report_queue.state.lock().callback_registered;
+        let registered = self.report_queue.state.checked_lock().map_err(crate::to_status)?.callback_registered;
         if registered {
             // SAFETY: ControllerDriver keeps HidIo opened until Stop or failed-Start rollback completes.
             let status = unsafe { (hid_io.unregister_report_callback)(hid_io, Some(Self::report_callback)) };
             if status != efi::Status::SUCCESS && status != efi::Status::NOT_STARTED {
                 return Err(status);
             }
-            self.report_queue.state.lock().callback_registered = false;
+            self.report_queue.state.checked_lock().map_err(crate::to_status)?.callback_registered = false;
         }
-        let event = self.report_queue.state.lock().process_queue_event;
-        if let Some(event) = event {
-            self.report_queue.services.events.close_event(event).map_err(crate::to_status)?;
-            self.report_queue.state.lock().process_queue_event = None;
+        let event = self.report_queue.state.checked_lock().map_err(crate::to_status)?.process_queue_event.take();
+        if let Some(event) = event
+            && let Err(error) = self.report_queue.services.events.close_event(event)
+        {
+            self.report_queue.state.checked_lock().map_err(crate::to_status)?.process_queue_event = Some(event);
+            return Err(crate::to_status(error));
         }
         let mut result = Ok(());
         for receiver in &self.report_queue.receivers {
@@ -303,21 +346,29 @@ impl UefiHidIo {
             }
         }
         result?;
-        self.report_queue.state.lock().shutdown_complete = true;
+        self.report_queue.state.checked_lock().map_err(crate::to_status)?.shutdown_complete = true;
         Ok(())
     }
 }
 
 impl Drop for UefiHidIo {
     fn drop(&mut self) {
-        if self.report_queue.state.lock().shutdown_complete {
+        let mut state = match self.report_queue.state.checked_lock() {
+            Ok(state) => state,
+            Err(error) => {
+                log::error!("UEFI HID: retaining resources after state lock failure during Drop: {error}");
+                return;
+            }
+        };
+        if state.shutdown_complete {
+            drop(state);
             // SAFETY: shutdown revoked all callbacks and closed the queue event.
             unsafe { ManuallyDrop::drop(&mut self.report_queue) };
             return;
         }
         // ControllerDriver teardown can close the source before dropping unpublished state. Only Start error handling
         // and Stop may use a managed source; preserve callback targets if either cannot finish cleanup.
-        self.report_queue.state.lock().shutting_down = true;
+        state.shutting_down = true;
         log::error!("UEFI HID: retaining resources of unpublished controller state");
     }
 }
@@ -491,11 +542,36 @@ pub(crate) mod test {
         assert_eq!(harness.stop(), efi::Status::SUCCESS);
     }
 
+    // Deliberately violate the locking invariant; checked_lock asserts this failure in debug builds.
+    #[cfg(not(debug_assertions))]
     #[test]
-    fn reentrant_reports_are_delivered_after_the_current_dispatch() {
+    fn report_lock_failure_allows_later_reports_and_receiver_lookup() {
+        let source = Source::new(false);
+        let harness = managed(&source, false, false);
+        assert_eq!(harness.start(), efi::Status::SUCCESS);
+        harness.dispatch.set(false);
+        harness.replace_receivers(vec![Box::new(mock_receiver())]);
+        harness
+            .driver
+            .with_shared_state(test_handle(2), |state| {
+                let queue = state.report_queue.state.checked_lock().unwrap();
+                source.send(1);
+                state.report_queue.process_reports(&source.protocol);
+                assert!(state.receiver::<MockHidReportReceiver>().is_none());
+                drop(queue);
+                source.send(2);
+                assert_eq!(state.report_queue.take_reports(), vec![vec![2]]);
+                assert!(state.receiver::<MockHidReportReceiver>().is_some());
+            })
+            .unwrap();
+        assert_eq!(harness.stop(), efi::Status::SUCCESS);
+        assert_eq!(source.unregisters.get(), 1);
+    }
+
+    #[test]
+    fn reports_enqueued_during_dispatch_are_delivered_in_the_next_batch() {
         struct Receiver {
             source: alloc::rc::Rc<Source>,
-            controller: ControllerStateRef<crate::hid::HidDriver>,
             reports: alloc::rc::Rc<core::cell::RefCell<Vec<u8>>>,
             dispatching: core::cell::Cell<bool>,
         }
@@ -506,9 +582,6 @@ pub(crate) mod test {
                 self.reports.borrow_mut().push(report[0]);
                 if report == [1] {
                     self.source.send(2);
-                    self.controller
-                        .with_shared_protocol(|state, protocol| state.report_queue.process_reports(protocol))
-                        .unwrap();
                 }
                 self.dispatching.set(false);
             }
@@ -521,7 +594,6 @@ pub(crate) mod test {
         let reports = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
         harness.replace_receivers(vec![Box::new(Receiver {
             source: source.clone(),
-            controller: harness.driver.state_ref(test_handle(2)),
             reports: reports.clone(),
             dispatching: core::cell::Cell::new(false),
         })]);
@@ -531,9 +603,8 @@ pub(crate) mod test {
         harness
             .driver
             .with_shared_state(test_handle(2), |state| {
-                let queue = state.report_queue.state.lock();
+                let queue = state.report_queue.state.checked_lock().expect("test state lock must be available");
                 assert!(queue.queue.is_empty());
-                assert!(!queue.dispatching);
             })
             .unwrap();
         assert_eq!(harness.stop(), efi::Status::SUCCESS);
@@ -562,14 +633,25 @@ pub(crate) mod test {
         harness
             .driver
             .with_shared_state(test_handle(2), |state| {
-                assert_eq!(state.report_queue.state.lock().queue, vec![vec![0x10, 0x20, 0x30]]);
+                assert_eq!(
+                    state.report_queue.state.checked_lock().expect("test state lock must be available").queue,
+                    vec![vec![0x10, 0x20, 0x30]]
+                );
             })
             .unwrap();
         harness.drain();
         harness
             .driver
             .with_shared_state(test_handle(2), |state| {
-                assert!(state.report_queue.state.lock().queue.is_empty());
+                assert!(
+                    state
+                        .report_queue
+                        .state
+                        .checked_lock()
+                        .expect("test state lock must be available")
+                        .queue
+                        .is_empty()
+                );
             })
             .unwrap();
         assert_eq!(harness.stop(), efi::Status::SUCCESS);
@@ -585,14 +667,23 @@ pub(crate) mod test {
         harness
             .driver
             .with_shared_state(test_handle(2), |state| {
-                state.report_queue.state.lock().shutting_down = true;
+                state.report_queue.state.checked_lock().expect("test state lock must be available").shutting_down =
+                    true;
             })
             .unwrap();
         source.send(1);
         harness
             .driver
             .with_shared_state(test_handle(2), |state| {
-                assert!(state.report_queue.state.lock().queue.is_empty());
+                assert!(
+                    state
+                        .report_queue
+                        .state
+                        .checked_lock()
+                        .expect("test state lock must be available")
+                        .queue
+                        .is_empty()
+                );
             })
             .unwrap();
         assert_eq!(harness.stop(), efi::Status::SUCCESS);
@@ -616,7 +707,15 @@ pub(crate) mod test {
         harness
             .driver
             .with_shared_state(test_handle(2), |state| {
-                assert!(state.report_queue.state.lock().queue.is_empty());
+                assert!(
+                    state
+                        .report_queue
+                        .state
+                        .checked_lock()
+                        .expect("test state lock must be available")
+                        .queue
+                        .is_empty()
+                );
             })
             .unwrap();
         assert_eq!(harness.stop(), efi::Status::SUCCESS);
@@ -824,7 +923,10 @@ pub(crate) mod test {
 
         pub(crate) fn begin_shutdown(&self) {
             self.driver
-                .with_shared_state(test_handle(2), |state| state.report_queue.state.lock().shutting_down = true)
+                .with_shared_state(test_handle(2), |state| {
+                    state.report_queue.state.checked_lock().expect("test state lock must be available").shutting_down =
+                        true
+                })
                 .unwrap();
         }
     }
@@ -975,7 +1077,15 @@ pub(crate) mod test {
         harness
             .driver
             .with_shared_state(test_handle(2), |state| {
-                assert!(state.report_queue.state.lock().queue.is_empty());
+                assert!(
+                    state
+                        .report_queue
+                        .state
+                        .checked_lock()
+                        .expect("test state lock must be available")
+                        .queue
+                        .is_empty()
+                );
             })
             .unwrap();
         let pointer = harness.pointer.get();
@@ -988,7 +1098,15 @@ pub(crate) mod test {
         harness
             .driver
             .with_shared_state(test_handle(2), |state| {
-                assert!(state.report_queue.state.lock().queue.is_empty());
+                assert!(
+                    state
+                        .report_queue
+                        .state
+                        .checked_lock()
+                        .expect("test state lock must be available")
+                        .queue
+                        .is_empty()
+                );
             })
             .unwrap();
         assert_eq!(harness.stop(), efi::Status::SUCCESS);
@@ -1022,7 +1140,7 @@ pub(crate) mod test {
             harness
                 .driver
                 .with_shared_state(test_handle(2), |state| {
-                    let queue = state.report_queue.state.lock();
+                    let queue = state.report_queue.state.checked_lock().expect("test state lock must be available");
                     assert!(queue.shutting_down);
                     assert!(!state.report_queue.receivers.is_empty());
                     assert!(queue.process_queue_event.is_some());
@@ -1052,7 +1170,7 @@ pub(crate) mod test {
         harness
             .driver
             .with_shared_state(test_handle(2), |state| {
-                let queue = state.report_queue.state.lock();
+                let queue = state.report_queue.state.checked_lock().expect("test state lock must be available");
                 assert!(queue.shutting_down);
                 assert!(queue.process_queue_event.is_none());
                 assert!(!state.report_queue.receivers.is_empty());
@@ -1101,7 +1219,7 @@ pub(crate) mod test {
         let queue = &**device.report_queue as *const ReportQueue;
         drop(device);
         // SAFETY: managed Drop deliberately retained the allocation because callbacks were not revoked.
-        assert!(unsafe { &*queue }.state.lock().shutting_down);
+        assert!(unsafe { &*queue }.state.checked_lock().expect("test state lock must be available").shutting_down);
         // SAFETY: no real producer or event holds this fixture; reclaim the deliberately retained Box.
         drop(unsafe { Box::from_raw(queue.cast_mut()) });
         assert_eq!(harness.stop(), efi::Status::SUCCESS);

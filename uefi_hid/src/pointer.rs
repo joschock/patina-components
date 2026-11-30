@@ -360,22 +360,30 @@ impl PointerHidHandler {
         &self,
         controller: ControllerStateRef<crate::hid::HidDriver>,
     ) -> Result<(), efi::Status> {
-        let mode = self.initialize_mode();
+        let mode = self.initialize_mode()?;
         let context = AbsolutePointerFfi::install(self.services, controller, self, mode)?;
-        self.state.lock().absolute_pointer = Some(context);
+        match self.state.checked_lock() {
+            Ok(mut state) => state.absolute_pointer = Some(context),
+            Err(error) => {
+                if let Err(status) = AbsolutePointerFfi::uninstall(self.services, controller.controller(), context) {
+                    log::error!("Failed to roll back absolute_pointer after state lock failure: {status:?}");
+                }
+                return Err(crate::to_status(error));
+            }
+        }
         Ok(())
     }
 
-    fn initialize_mode(&self) -> protocols::absolute_pointer::Mode {
-        AbsolutePointerFfi::initialize_mode(&self.state.lock().processor)
+    fn initialize_mode(&self) -> Result<protocols::absolute_pointer::Mode, efi::Status> {
+        Ok(AbsolutePointerFfi::initialize_mode(&self.state.checked_lock().map_err(crate::to_status)?.processor))
     }
 
     fn uninstall_protocol_interface(&self, controller: Handle) -> Result<(), efi::Status> {
-        let context = self.state.lock().absolute_pointer.take();
+        let context = self.state.checked_lock().map_err(crate::to_status)?.absolute_pointer.take();
         if let Some(context) = context
             && let Err(status) = AbsolutePointerFfi::uninstall(self.services, controller, context)
         {
-            self.state.lock().absolute_pointer = Some(context);
+            self.state.checked_lock().map_err(crate::to_status)?.absolute_pointer = Some(context);
             return Err(status);
         }
         Ok(())
@@ -385,7 +393,10 @@ impl PointerHidHandler {
 impl HidReportReceiver for PointerHidHandler {
     fn receive_report(&self, report: &[u8], _hid_io: &dyn HidIo) {
         log::trace!("pointer::receive_report: {:?} bytes", report.len());
-        self.state.lock().processor.process_report(report);
+        match self.state.checked_lock() {
+            Ok(mut state) => state.processor.process_report(report),
+            Err(error) => log::error!("pointer::receive_report: cannot lock pointer state: {error}"),
+        }
     }
     fn shutdown(&self, controller: Handle) -> Result<(), efi::Status> {
         self.uninstall_protocol_interface(controller)
@@ -519,15 +530,22 @@ pub(crate) mod test {
         });
         let receiver = receiver_for_test(services);
         receiver.receive_report(&[128], &crate::hid_io::MockHidIo::new());
-        assert!(receiver.state.lock().processor.state_changed);
-        let context = receiver.state.lock().absolute_pointer.unwrap();
+        assert!(receiver.state.checked_lock().expect("test state lock must be available").processor.state_changed);
+        let context =
+            receiver.state.checked_lock().expect("test state lock must be available").absolute_pointer.unwrap();
         let protocol = context.cast::<protocols::absolute_pointer::Protocol>().as_ptr();
         // SAFETY: the installed protocol is the first field of the live, ControllerDriver-owned context.
         assert_eq!(unsafe { ((*protocol).reset)(protocol, false) }, efi::Status::SUCCESS);
-        assert!(!receiver.state.lock().processor.state_changed);
-        assert_eq!(receiver.state.lock().absolute_pointer, Some(context));
+        assert!(!receiver.state.checked_lock().expect("test state lock must be available").processor.state_changed);
+        assert_eq!(
+            receiver.state.checked_lock().expect("test state lock must be available").absolute_pointer,
+            Some(context)
+        );
         receiver.receive_report(&[0], &crate::hid_io::MockHidIo::new());
-        assert_eq!(receiver.state.lock().processor.current_state.current_x, 0);
+        assert_eq!(
+            receiver.state.checked_lock().expect("test state lock must be available").processor.current_state.current_x,
+            0
+        );
         drop(receiver);
         assert_eq!(closed.load(Ordering::SeqCst), 1);
     }
@@ -557,7 +575,7 @@ pub(crate) mod test {
         root.set(Some(receiver.root));
         assert_eq!(receiver.harness.stop(), efi::Status::ACCESS_DENIED);
         assert_eq!(receiver.harness.driver.controllers(), alloc::vec![crate::test_stubs::test_handle(2)]);
-        assert!(receiver.state.lock().absolute_pointer.is_some());
+        assert!(receiver.state.checked_lock().expect("test state lock must be available").absolute_pointer.is_some());
         assert_eq!(receiver.harness.stop(), efi::Status::SUCCESS);
     }
 
@@ -615,7 +633,7 @@ pub(crate) mod test {
         let receiver = receiver_for_test(services);
         assert_eq!(receiver.harness.stop(), efi::Status::INVALID_PARAMETER);
         assert_eq!(receiver.harness.driver.controllers(), alloc::vec![crate::test_stubs::test_handle(2)]);
-        assert!(receiver.state.lock().absolute_pointer.is_some());
+        assert!(receiver.state.checked_lock().expect("test state lock must be available").absolute_pointer.is_some());
         assert_eq!(receiver.harness.stop(), efi::Status::SUCCESS);
     }
 

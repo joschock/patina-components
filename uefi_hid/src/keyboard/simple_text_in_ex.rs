@@ -54,7 +54,15 @@ impl SimpleTextInExFfi {
                 Self::signal_if_key_available(services, controller_ref, event);
             })
             .map_err(to_status)?;
-        handler.state.lock().wait_for_key_ex_event = Some(wait_for_key_event);
+        match handler.state.checked_lock() {
+            Ok(mut state) => state.wait_for_key_ex_event = Some(wait_for_key_event),
+            Err(error) => {
+                if let Err(cleanup_error) = services.events.close_event(wait_for_key_event) {
+                    log::error!("Failed to roll back wait_for_key_ex after state lock failure: {cleanup_error:?}");
+                }
+                return Err(to_status(error));
+            }
+        }
 
         // Key notifies dispatch at TPL_CALLBACK per UEFI spec 2.11 section 12.2.5.
         let key_notify_event =
@@ -67,7 +75,18 @@ impl SimpleTextInExFfi {
                     return Err(to_status(error));
                 }
             };
-        handler.state.lock().key_notify_event = Some(key_notify_event);
+        match handler.state.checked_lock() {
+            Ok(mut state) => state.key_notify_event = Some(key_notify_event),
+            Err(error) => {
+                if let Err(cleanup_error) = services.events.close_event(key_notify_event) {
+                    log::error!("Failed to roll back key_notify_event after state lock failure: {cleanup_error:?}");
+                }
+                if let Err(status) = handler.uninstall_simple_text_in_ex_events() {
+                    log::error!("Failed to roll back simple_text_in_ex events after state lock failure: {status:?}");
+                }
+                return Err(to_status(error));
+            }
+        }
 
         let ctx = NonNull::new(Box::into_raw(Box::new(SimpleTextInExFfi {
             simple_text_in_ex: protocols::simple_text_input_ex::Protocol {
@@ -129,7 +148,9 @@ impl SimpleTextInExFfi {
         let context = unsafe { (this as *const Self).as_ref() };
         let Some(context) = context else { return efi::Status::INVALID_PARAMETER };
         with_keyboard(context.controller_ref, |keyboard_handler| {
-            keyboard_handler.reset(extended_verification.into());
+            if let Err(status) = keyboard_handler.reset(extended_verification.into()) {
+                return status;
+            }
             log::trace!("simple_text_in_ex_reset: extended_verification={:?}", bool::from(extended_verification));
             efi::Status::SUCCESS
         })
@@ -149,7 +170,10 @@ impl SimpleTextInExFfi {
             return efi::Status::INVALID_PARAMETER;
         };
         with_keyboard(context.controller_ref, |keyboard_handler| {
-            let mut state = keyboard_handler.state.lock();
+            let mut state = match keyboard_handler.state.checked_lock() {
+                Ok(state) => state,
+                Err(error) => return to_status(error),
+            };
             let kq = &mut state.key_queue;
             if let Some(key) = kq.pop_key() {
                 log::trace!(
@@ -190,7 +214,9 @@ impl SimpleTextInExFfi {
                     return efi::Status::DEVICE_ERROR;
                 };
                 // SAFETY: reading through pointer; null-checked at top of function.
-                keyboard_handler.set_key_toggle_state(unsafe { key_toggle_state.read() }, hid_io);
+                if let Err(status) = keyboard_handler.set_key_toggle_state(unsafe { key_toggle_state.read() }, hid_io) {
+                    return status;
+                }
                 log::trace!("simple_text_in_ex_set_state: toggle state set");
                 efi::Status::SUCCESS
             })
@@ -219,7 +245,10 @@ impl SimpleTextInExFfi {
         with_keyboard(context.controller_ref, |keyboard_handler| {
             // SAFETY: reading through pointer; null-checked at top of function.
             let key_data = unsafe { key_data_ptr.read() };
-            let handle = keyboard_handler.insert_key_notify_callback(key_data, key_notification_function);
+            let handle = match keyboard_handler.insert_key_notify_callback(key_data, key_notification_function) {
+                Ok(handle) => handle,
+                Err(status) => return status,
+            };
             log::trace!("simple_text_in_ex_register_key_notify: handle=0x{:X}", handle);
             // SAFETY: writing through output pointer; null-checked at top of function.
             unsafe { notify_handle.write(handle as *mut c_void) };
@@ -261,7 +290,13 @@ impl SimpleTextInExFfi {
         event: Event,
     ) {
         let _ = with_keyboard(controller, |keyboard_handler| {
-            let mut state = keyboard_handler.state.lock();
+            let mut state = match keyboard_handler.state.checked_lock() {
+                Ok(state) => state,
+                Err(error) => {
+                    log::error!("Cannot check wait_for_key_ex: {error}");
+                    return;
+                }
+            };
             let kq = &mut state.key_queue;
             while let Some(key_data) = kq.peek_key() {
                 if key_data.key.unicode_char == 0 && key_data.key.scan_code == 0 {
@@ -282,7 +317,13 @@ impl SimpleTextInExFfi {
     fn process_key_notifies(controller: ControllerStateRef<crate::hid::HidDriver>) {
         let _ = with_keyboard(controller, |keyboard_handler| {
             loop {
-                let (pending_key, pending_callbacks) = keyboard_handler.pending_callbacks();
+                let (pending_key, pending_callbacks) = match keyboard_handler.pending_callbacks() {
+                    Ok(pending) => pending,
+                    Err(status) => {
+                        log::error!("Cannot dispatch key notifications: {status:?}");
+                        return;
+                    }
+                };
                 if let Some(mut pending_key) = pending_key {
                     let key_ptr = &mut pending_key as *mut protocols::simple_text_input_ex::KeyData;
                     for callback in pending_callbacks {
@@ -343,6 +384,33 @@ pub(crate) mod test {
         SimpleTextInExFfi::simple_text_in_ex_set_state(&mut ctx.simple_text_in_ex, &mut toggle_state)
     }
 
+    // Deliberately violate the locking invariant; checked_lock asserts this failure in debug builds.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn protocol_lock_failures_return_access_denied_without_writing_output() {
+        let services = mock_boot_services();
+        let handler = TestKeyboard::new(services);
+        let mut context = test_context(services, &handler);
+        let mut key = protocols::simple_text_input_ex::KeyData::default();
+        key.key.scan_code = 0x1234;
+        let guard = handler.state.checked_lock().unwrap();
+        assert_eq!(
+            SimpleTextInExFfi::simple_text_in_ex_read_key_stroke(&mut context.simple_text_in_ex, &mut key),
+            efi::Status::ACCESS_DENIED
+        );
+        assert_eq!(key.key.scan_code, 0x1234);
+        assert_eq!(
+            SimpleTextInExFfi::simple_text_in_ex_reset(&mut context.simple_text_in_ex, false.into()),
+            efi::Status::ACCESS_DENIED
+        );
+        assert_eq!(set_toggle_state(&handler, 0), efi::Status::ACCESS_DENIED);
+        drop(guard);
+        assert_eq!(
+            SimpleTextInExFfi::simple_text_in_ex_read_key_stroke(&mut context.simple_text_in_ex, &mut key),
+            efi::Status::NOT_READY
+        );
+    }
+
     // --- install/uninstall ---
 
     #[test]
@@ -370,18 +438,19 @@ pub(crate) mod test {
         let handler = TestKeyboard::new(services);
         handler.set_layout(Some(crate::keyboard::layout::get_default_keyboard_layout()));
         let ctx = SimpleTextInExFfi::install(services, handler.controller_ref(), &handler).unwrap();
-        handler.state.lock().simple_text_in_ex = Some(ctx);
+        handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex = Some(ctx);
         let mut notify = callback.borrow_mut().take().unwrap();
         notify(test_event(0x42));
         assert_eq!(signals.get(), 0);
         handler
             .state
-            .lock()
+            .checked_lock()
+            .expect("test state lock must be available")
             .key_queue
             .keystroke(Usage::from(0x00070028u32), super::super::key_queue::KeyAction::KeyDown);
         notify(test_event(0x42));
         assert_eq!(signals.get(), 1);
-        handler.pop_key();
+        handler.pop_key().unwrap();
         notify(test_event(0x42));
         assert_eq!(signals.get(), 1);
         drop(notify);
@@ -412,8 +481,14 @@ pub(crate) mod test {
 
         let handler = TestKeyboard::new(services);
         let ctx = SimpleTextInExFfi::install(services, handler.controller_ref(), &handler).unwrap();
-        assert_eq!(handler.state.lock().wait_for_key_ex_event, Some(test_event(0x42)));
-        assert_eq!(handler.state.lock().key_notify_event, Some(test_event(0x99)));
+        assert_eq!(
+            handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event,
+            Some(test_event(0x42))
+        );
+        assert_eq!(
+            handler.state.checked_lock().expect("test state lock must be available").key_notify_event,
+            Some(test_event(0x99))
+        );
 
         // SAFETY: Reclaiming the Box leaked by install.
         drop(unsafe { Box::from_raw(ctx.as_ptr()) });
@@ -469,11 +544,16 @@ pub(crate) mod test {
             SimpleTextInExFfi::install(services, handler.controller_ref(), &handler).err(),
             Some(efi::Status::UNSUPPORTED)
         );
-        assert!(handler.state.lock().simple_text_in_ex.is_none());
-        assert_eq!(handler.state.lock().wait_for_key_ex_event, Some(test_event(0x42)));
-        assert!(handler.state.lock().key_notify_event.is_none());
+        assert!(handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex.is_none());
+        assert_eq!(
+            handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event,
+            Some(test_event(0x42))
+        );
+        assert!(handler.state.checked_lock().expect("test state lock must be available").key_notify_event.is_none());
         assert!(handler.teardown(test_handle(2)));
-        assert!(handler.state.lock().wait_for_key_ex_event.is_none());
+        assert!(
+            handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event.is_none()
+        );
     }
 
     #[test]
@@ -514,11 +594,16 @@ pub(crate) mod test {
             SimpleTextInExFfi::install(services, handler.controller_ref(), &handler),
             Err(efi::Status::ACCESS_DENIED)
         ));
-        assert!(handler.state.lock().simple_text_in_ex.is_none());
-        assert!(handler.state.lock().wait_for_key_ex_event.is_none());
-        assert_eq!(handler.state.lock().key_notify_event, Some(test_event(0x99)));
+        assert!(handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex.is_none());
+        assert!(
+            handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event.is_none()
+        );
+        assert_eq!(
+            handler.state.checked_lock().expect("test state lock must be available").key_notify_event,
+            Some(test_event(0x99))
+        );
         assert!(handler.teardown(test_handle(2)));
-        assert!(handler.state.lock().key_notify_event.is_none());
+        assert!(handler.state.checked_lock().expect("test state lock must be available").key_notify_event.is_none());
     }
 
     #[test]
@@ -556,7 +641,7 @@ pub(crate) mod test {
         let handler = TestKeyboard::new(services);
         let ctx = leaked_context(services, &handler);
         {
-            let mut state = handler.state.lock();
+            let mut state = handler.state.checked_lock().expect("test state lock must be available");
             state.simple_text_in_ex = Some(ctx);
             state.wait_for_key_ex_event = Some(test_event(0x42));
             state.key_notify_event = Some(test_event(0x99));
@@ -564,16 +649,27 @@ pub(crate) mod test {
 
         let result = handler.uninstall_protocol_interfaces(test_handle(2));
         assert_eq!(result, Err(efi::Status::ACCESS_DENIED));
-        assert_eq!(handler.state.lock().simple_text_in_ex, Some(ctx));
-        assert_eq!(handler.state.lock().wait_for_key_ex_event, Some(test_event(0x42)));
-        assert_eq!(handler.state.lock().key_notify_event, Some(test_event(0x99)));
+        assert_eq!(
+            handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex,
+            Some(ctx)
+        );
+        assert_eq!(
+            handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event,
+            Some(test_event(0x42))
+        );
+        assert_eq!(
+            handler.state.checked_lock().expect("test state lock must be available").key_notify_event,
+            Some(test_event(0x99))
+        );
         assert_eq!(closes.get(), 0);
 
         fail_uninstall.set(false);
         assert_eq!(handler.uninstall_protocol_interfaces(test_handle(2)), Ok(()));
-        assert!(handler.state.lock().simple_text_in_ex.is_none());
-        assert!(handler.state.lock().wait_for_key_ex_event.is_none());
-        assert!(handler.state.lock().key_notify_event.is_none());
+        assert!(handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex.is_none());
+        assert!(
+            handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event.is_none()
+        );
+        assert!(handler.state.checked_lock().expect("test state lock must be available").key_notify_event.is_none());
         assert_eq!(closes.get(), 2);
     }
 
@@ -592,17 +688,22 @@ pub(crate) mod test {
         let handler = TestKeyboard::new(services);
         let ctx = leaked_context(services, &handler);
         {
-            let mut state = handler.state.lock();
+            let mut state = handler.state.checked_lock().expect("test state lock must be available");
             state.simple_text_in_ex = Some(ctx);
             state.wait_for_key_ex_event = Some(test_event(0x42));
             state.key_notify_event = Some(test_event(0x99));
         }
         assert_eq!(handler.uninstall_protocol_interfaces(test_handle(2)), Err(efi::Status::INVALID_PARAMETER));
-        assert!(handler.state.lock().simple_text_in_ex.is_none());
-        assert!(handler.state.lock().wait_for_key_ex_event.is_none());
-        assert_eq!(handler.state.lock().key_notify_event, Some(test_event(0x99)));
+        assert!(handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex.is_none());
+        assert!(
+            handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event.is_none()
+        );
+        assert_eq!(
+            handler.state.checked_lock().expect("test state lock must be available").key_notify_event,
+            Some(test_event(0x99))
+        );
         assert_eq!(handler.uninstall_protocol_interfaces(test_handle(2)), Ok(()));
-        assert!(handler.state.lock().key_notify_event.is_none());
+        assert!(handler.state.checked_lock().expect("test state lock must be available").key_notify_event.is_none());
     }
 
     #[test]
@@ -645,15 +746,19 @@ pub(crate) mod test {
         root.set(Some(NonNull::from(&*handler)));
         handler.set_layout(Some(crate::keyboard::layout::get_default_keyboard_layout()));
         let ctx = SimpleTextInExFfi::install(services, handler.controller_ref(), &handler).unwrap();
-        handler.state.lock().simple_text_in_ex = Some(ctx);
+        handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex = Some(ctx);
         assert_eq!(handler.uninstall_protocol_interfaces(test_handle(2)), Err(efi::Status::INVALID_PARAMETER));
-        assert!(handler.state.lock().simple_text_in_ex.is_none());
-        assert_eq!(handler.state.lock().wait_for_key_ex_event, Some(test_event(0x42)));
-        assert!(handler.state.lock().key_notify_event.is_none());
+        assert!(handler.state.checked_lock().expect("test state lock must be available").simple_text_in_ex.is_none());
+        assert_eq!(
+            handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event,
+            Some(test_event(0x42))
+        );
+        assert!(handler.state.checked_lock().expect("test state lock must be available").key_notify_event.is_none());
 
         handler
             .state
-            .lock()
+            .checked_lock()
+            .expect("test state lock must be available")
             .key_queue
             .keystroke(Usage::from(0x00070028u32), super::super::key_queue::KeyAction::KeyDown);
         let mut notify = callback.borrow_mut().take().unwrap();
@@ -662,7 +767,9 @@ pub(crate) mod test {
         drop(notify);
 
         assert_eq!(handler.uninstall_protocol_interfaces(test_handle(2)), Ok(()));
-        assert!(handler.state.lock().wait_for_key_ex_event.is_none());
+        assert!(
+            handler.state.checked_lock().expect("test state lock must be available").wait_for_key_ex_event.is_none()
+        );
     }
 
     // --- FFI callbacks ---
@@ -756,7 +863,8 @@ pub(crate) mod test {
         // Push an Enter keystroke (usage 0x00070028).
         handler
             .state
-            .lock()
+            .checked_lock()
+            .expect("test state lock must be available")
             .key_queue
             .keystroke(Usage::from(0x00070028u32), super::super::key_queue::KeyAction::KeyDown);
         let mut ctx = test_context(boot_services, &handler);
@@ -944,7 +1052,8 @@ pub(crate) mod test {
         handler.set_layout(Some(crate::keyboard::layout::get_default_keyboard_layout()));
         handler
             .state
-            .lock()
+            .checked_lock()
+            .expect("test state lock must be available")
             .key_queue
             .keystroke(Usage::from(0x00070028u32), super::super::key_queue::KeyAction::KeyDown);
         let ctx = test_context(services, &handler);

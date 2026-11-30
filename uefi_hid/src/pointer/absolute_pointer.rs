@@ -89,7 +89,7 @@ impl AbsolutePointerFfi {
             Err(error) => {
                 if let Err(error) = services.events.close_event(wait_for_input_event) {
                     log::error!("Failed to close wait_for_input after install failure: {:?}", error);
-                    pointer_handler.state.lock().absolute_pointer = Some(pointer_ctx);
+                    pointer_handler.state.checked_lock().map_err(to_status)?.absolute_pointer = Some(pointer_ctx);
                 } else {
                     // SAFETY: pointer_ctx was not published and its event is closed.
                     drop(unsafe { Box::from_raw(pointer_ctx.as_ptr()) });
@@ -180,7 +180,13 @@ impl AbsolutePointerFfi {
         event: Event,
     ) {
         let _ = with_pointer(controller, |pointer_handler| {
-            let state_changed = pointer_handler.state.lock().processor.state_changed;
+            let state_changed = match pointer_handler.state.checked_lock() {
+                Ok(state) => state.processor.state_changed,
+                Err(error) => {
+                    log::error!("Cannot check wait_for_input: {error}");
+                    return;
+                }
+            };
             if state_changed && let Err(error) = services.events.signal_event(event) {
                 log::error!("Failed to signal wait_for_input: {:?}", error);
             }
@@ -199,7 +205,10 @@ impl AbsolutePointerFfi {
         let context =
             unsafe { (this as *const AbsolutePointerFfi).as_ref() }.expect("context pointer should not be null");
         with_pointer(context.controller_ref, |pointer_handler| {
-            pointer_handler.state.lock().reset();
+            match pointer_handler.state.checked_lock() {
+                Ok(mut state) => state.reset(),
+                Err(error) => return to_status(error),
+            }
             efi::Status::SUCCESS
         })
         .unwrap_or_else(|status| status)
@@ -218,7 +227,10 @@ impl AbsolutePointerFfi {
         let context =
             unsafe { (this as *const AbsolutePointerFfi).as_ref() }.expect("context pointer should not be null");
         with_pointer(context.controller_ref, |pointer_handler| {
-            let mut handler_state = pointer_handler.state.lock();
+            let mut handler_state = match pointer_handler.state.checked_lock() {
+                Ok(state) => state,
+                Err(error) => return to_status(error),
+            };
             let pointer_state = &mut handler_state.processor;
             if pointer_state.state_changed {
                 // SAFETY: state is non-null (checked above), using write_unaligned to avoid any alignment issues.
@@ -274,7 +286,7 @@ mod test {
             absolute_pointer: protocols::absolute_pointer::Protocol {
                 reset: AbsolutePointerFfi::absolute_pointer_reset,
                 get_state: AbsolutePointerFfi::absolute_pointer_get_state,
-                mode: Box::into_raw(Box::new(handler.initialize_mode())),
+                mode: Box::into_raw(Box::new(handler.initialize_mode().unwrap())),
                 wait_for_input: ptr::null_mut(),
             },
             services: boot_services,
@@ -369,7 +381,7 @@ mod test {
         let handler = TestPointer::new(boot_services);
         // Set up some non-default state.
         {
-            let mut state = handler.state.lock();
+            let mut state = handler.state.checked_lock().expect("test state lock must be available");
             state.processor.current_state.current_x = 100;
             state.processor.state_changed = true;
         }
@@ -378,7 +390,7 @@ mod test {
         let status = AbsolutePointerFfi::absolute_pointer_reset(&mut ctx.absolute_pointer as *mut _, false);
 
         assert_eq!(status, efi::Status::SUCCESS);
-        let state = handler.state.lock();
+        let state = handler.state.checked_lock().expect("test state lock must be available");
         assert_eq!(state.processor.current_state.current_x, CENTER);
         assert_eq!(state.processor.current_state.current_y, CENTER);
         assert!(!state.processor.state_changed);
@@ -440,7 +452,7 @@ mod test {
         let boot_services = mock_boot_services();
         let handler = TestPointer::new(boot_services);
         {
-            let mut state = handler.state.lock();
+            let mut state = handler.state.checked_lock().expect("test state lock must be available");
             state.processor.current_state.current_x = 200;
             state.processor.current_state.current_y = 300;
             state.processor.current_state.active_buttons = 1;
@@ -458,7 +470,7 @@ mod test {
         assert_eq!(out_state.current_y, 300);
         assert_eq!(out_state.active_buttons, 1);
         // Flag should be cleared after read.
-        assert!(!handler.state.lock().processor.state_changed);
+        assert!(!handler.state.checked_lock().expect("test state lock must be available").processor.state_changed);
     }
 
     #[test]
@@ -496,7 +508,7 @@ mod test {
         });
 
         let handler = TestPointer::new(services);
-        handler.state.lock().processor.state_changed = true;
+        handler.state.checked_lock().expect("test state lock must be available").processor.state_changed = true;
 
         let ctx = test_context(services, &handler);
         AbsolutePointerFfi::signal_if_input_available(ctx.services, ctx.controller_ref, test_event(0x1234));
@@ -551,15 +563,20 @@ mod test {
             timers.expect_create_timer_event_no_notify().never();
         });
         let handler = TestPointer::new(services);
-        let ctx = AbsolutePointerFfi::install(services, handler.controller_ref(), &handler, handler.initialize_mode())
-            .unwrap();
+        let ctx = AbsolutePointerFfi::install(
+            services,
+            handler.controller_ref(),
+            &handler,
+            handler.initialize_mode().unwrap(),
+        )
+        .unwrap();
         let mut notify = callback.borrow_mut().take().unwrap();
         notify(test_event(0x42));
         assert_eq!(signals.get(), 0);
-        handler.state.lock().processor.state_changed = true;
+        handler.state.checked_lock().expect("test state lock must be available").processor.state_changed = true;
         notify(test_event(0x42));
         assert_eq!(signals.get(), 1);
-        handler.state.lock().processor.state_changed = false;
+        handler.state.checked_lock().expect("test state lock must be available").processor.state_changed = false;
         notify(test_event(0x42));
         assert_eq!(signals.get(), 1);
         drop(notify);
@@ -601,8 +618,13 @@ mod test {
         });
 
         let handler = TestPointer::new(services);
-        let ctx = AbsolutePointerFfi::install(services, handler.controller_ref(), &handler, handler.initialize_mode())
-            .unwrap();
+        let ctx = AbsolutePointerFfi::install(
+            services,
+            handler.controller_ref(),
+            &handler,
+            handler.initialize_mode().unwrap(),
+        )
+        .unwrap();
 
         // SAFETY: Reclaiming the Box leaked by install.
         drop(unsafe { Box::from_raw(ctx.as_ptr()) });
@@ -616,8 +638,12 @@ mod test {
         });
 
         let handler = TestPointer::new(services);
-        let result =
-            AbsolutePointerFfi::install(services, handler.controller_ref(), &handler, handler.initialize_mode());
+        let result = AbsolutePointerFfi::install(
+            services,
+            handler.controller_ref(),
+            &handler,
+            handler.initialize_mode().unwrap(),
+        );
         assert_eq!(result.err(), Some(efi::Status::UNSUPPORTED));
     }
 
@@ -634,8 +660,12 @@ mod test {
         });
 
         let handler = TestPointer::new(services);
-        let result =
-            AbsolutePointerFfi::install(services, handler.controller_ref(), &handler, handler.initialize_mode());
+        let result = AbsolutePointerFfi::install(
+            services,
+            handler.controller_ref(),
+            &handler,
+            handler.initialize_mode().unwrap(),
+        );
         assert_eq!(result.err(), Some(efi::Status::ACCESS_DENIED));
         assert_eq!(CLOSED.load(Ordering::SeqCst), 1);
     }
@@ -652,17 +682,25 @@ mod test {
                 .returning_st(move |_| if failure.get() { Err(EventError::InvalidParameter) } else { Ok(()) });
         });
         let handler = TestPointer::new(services);
-        let result =
-            AbsolutePointerFfi::install(services, handler.controller_ref(), &handler, handler.initialize_mode());
+        let result = AbsolutePointerFfi::install(
+            services,
+            handler.controller_ref(),
+            &handler,
+            handler.initialize_mode().unwrap(),
+        );
         assert_eq!(result.err(), Some(efi::Status::ACCESS_DENIED));
-        let context = handler.state.lock().absolute_pointer.unwrap();
+        let context =
+            handler.state.checked_lock().expect("test state lock must be available").absolute_pointer.unwrap();
         // SAFETY: failed cleanup keeps the context and its owned mode allocated.
         assert!(!unsafe { context.as_ref() }.absolute_pointer.mode.is_null());
         assert_eq!(handler.shutdown(test_handle(2)), Err(efi::Status::INVALID_PARAMETER));
-        assert_eq!(handler.state.lock().absolute_pointer, Some(context));
+        assert_eq!(
+            handler.state.checked_lock().expect("test state lock must be available").absolute_pointer,
+            Some(context)
+        );
         fail_close.set(false);
         assert_eq!(handler.shutdown(test_handle(2)), Ok(()));
-        assert!(handler.state.lock().absolute_pointer.is_none());
+        assert!(handler.state.checked_lock().expect("test state lock must be available").absolute_pointer.is_none());
     }
 
     #[test]

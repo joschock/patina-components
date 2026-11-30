@@ -13,7 +13,10 @@ use core::ffi::c_void;
 
 use r_efi::efi;
 
-use patina::vendor_protocols::hid_io::{HidIoProtocol, HidIoReportCallback, HidReportType};
+use patina::{
+    error::EfiError,
+    vendor_protocols::hid_io::{HidIoProtocol, HidIoReportCallback, HidReportType},
+};
 
 use crate::{control_transfers, device::UsbHidDevice, interrupt_transfers};
 
@@ -189,7 +192,10 @@ unsafe extern "efiapi" fn hid_register_report_callback(
     device
         .with_controller(|device, usb_io| {
             {
-                let mut state = device.mutable.lock();
+                let mut state = match device.mutable.checked_lock() {
+                    Ok(state) => state,
+                    Err(error) => return EfiError::from(error).into(),
+                };
                 if state.report_callback.callback.is_some() {
                     return efi::Status::ALREADY_STARTED;
                 }
@@ -200,7 +206,10 @@ unsafe extern "efiapi" fn hid_register_report_callback(
             match interrupt_transfers::initiate_async_interrupt_input_transfers(device, usb_io) {
                 Ok(()) => efi::Status::SUCCESS,
                 Err(status) => {
-                    device.mutable.lock().report_callback = crate::device::ReportCallbackState::default();
+                    match device.mutable.checked_lock() {
+                        Ok(mut state) => state.report_callback = crate::device::ReportCallbackState::default(),
+                        Err(error) => return EfiError::from(error).into(),
+                    }
                     status
                 }
             }
@@ -231,7 +240,10 @@ unsafe extern "efiapi" fn hid_unregister_report_callback(
     device
         .with_controller(|device, usb_io| {
             {
-                let mut state = device.mutable.lock();
+                let mut state = match device.mutable.checked_lock() {
+                    Ok(state) => state,
+                    Err(error) => return EfiError::from(error).into(),
+                };
                 let Some(registered) = state.report_callback.callback else {
                     return efi::Status::NOT_STARTED;
                 };
@@ -249,7 +261,10 @@ unsafe extern "efiapi" fn hid_unregister_report_callback(
                 }
             }
             {
-                let mut state = device.mutable.lock();
+                let mut state = match device.mutable.checked_lock() {
+                    Ok(state) => state,
+                    Err(error) => return EfiError::from(error).into(),
+                };
                 state.report_callback = crate::device::ReportCallbackState::default();
                 state.unregistering = false;
             }
@@ -354,6 +369,27 @@ mod test {
         _report_buffer: *mut c_void,
         _context: *mut c_void,
     ) {
+    }
+
+    // Deliberately violate the locking invariant; checked_lock asserts this failure in debug builds.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn callback_registration_propagates_lock_failure_without_registering() {
+        let usb_io = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
+        let device = make_device(&usb_io, vec![0u8; 8]);
+        device.with_state(|state| {
+            let guard = state.mutable.checked_lock().unwrap();
+            // SAFETY: the fixture owns the protocol wrapper and callback for the duration of this call.
+            let status =
+                unsafe { hid_register_report_callback(device.hid_io(), Some(test_callback), core::ptr::null_mut()) };
+            assert_eq!(status, efi::Status::ACCESS_DENIED);
+            assert!(guard.report_callback.callback.is_none());
+            assert!(!guard.transfer_active);
+        });
+        // SAFETY: the fixture owns the protocol wrapper and callback for the duration of this call.
+        let status =
+            unsafe { hid_register_report_callback(device.hid_io(), Some(test_callback), core::ptr::null_mut()) };
+        assert_eq!(status, efi::Status::SUCCESS);
     }
 
     // ---- get_report_descriptor tests ----
@@ -672,7 +708,15 @@ mod test {
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_register_report_callback(hid_io_ptr, Some(test_callback), core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::SUCCESS);
-        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_some()));
+        assert!(device.with_state(|context| {
+            context
+                .mutable
+                .checked_lock()
+                .expect("test state lock must be available")
+                .report_callback
+                .callback
+                .is_some()
+        }));
     }
 
     #[test]
@@ -698,7 +742,15 @@ mod test {
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_register_report_callback(hid_io_ptr, Some(test_callback), core::ptr::null_mut()) };
         assert_eq!(status, efi::Status::DEVICE_ERROR);
-        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_none()));
+        assert!(device.with_state(|context| {
+            context
+                .mutable
+                .checked_lock()
+                .expect("test state lock must be available")
+                .report_callback
+                .callback
+                .is_none()
+        }));
     }
 
     // ---- unregister_report_callback tests ----
@@ -732,7 +784,15 @@ mod test {
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_unregister_report_callback(hid_io_ptr, Some(other_callback)) };
         assert_eq!(status, efi::Status::NOT_STARTED);
-        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_some()));
+        assert!(device.with_state(|context| {
+            context
+                .mutable
+                .checked_lock()
+                .expect("test state lock must be available")
+                .report_callback
+                .callback
+                .is_some()
+        }));
     }
 
     #[test]
@@ -746,6 +806,14 @@ mod test {
         // SAFETY: device is a valid UsbHidDevice.
         let status = unsafe { hid_unregister_report_callback(hid_io_ptr, Some(test_callback)) };
         assert_eq!(status, efi::Status::SUCCESS);
-        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_none()));
+        assert!(device.with_state(|context| {
+            context
+                .mutable
+                .checked_lock()
+                .expect("test state lock must be available")
+                .report_callback
+                .callback
+                .is_none()
+        }));
     }
 }

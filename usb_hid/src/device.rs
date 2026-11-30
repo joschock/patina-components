@@ -87,7 +87,7 @@ pub struct UsbHidControllerState {
 
 impl UsbHidControllerState {
     pub(crate) fn shutdown(&self, usb_io: &usb_io::Protocol) -> Result<(), ProtocolError> {
-        if self.mutable.lock().transfer_active {
+        if self.mutable.checked_lock().map_err(|error| ProtocolError::from(EfiError::from(error)))?.transfer_active {
             crate::interrupt_transfers::shutdown_async_interrupt_input_transfers(self, usb_io)
                 .map_err(|status| ProtocolError::from(EfiError::from(status)))?;
         }
@@ -96,24 +96,40 @@ impl UsbHidControllerState {
 
     fn release_resources(&self) -> Result<(), ProtocolError> {
         // Never reclaim callback targets while a transfer may still reference them.
-        if self.mutable.lock().transfer_active {
+        if self.mutable.checked_lock().map_err(|error| ProtocolError::from(EfiError::from(error)))?.transfer_active {
             return Err(ProtocolError::AccessDenied);
         }
-        let event = self.mutable.lock().recovery_event;
+        let event = self
+            .mutable
+            .checked_lock()
+            .map_err(|error| ProtocolError::from(EfiError::from(error)))?
+            .recovery_event
+            .take();
         if let Some(event) = event {
-            self.services
+            let cleanup = self
+                .services
                 .timers
                 .set_timer(event, TimerType::Cancel)
-                .map_err(|error| ProtocolError::from(EfiError::from(error)))?;
-            self.services.events.close_event(event).map_err(|error| ProtocolError::from(EfiError::from(error)))?;
-            self.mutable.lock().recovery_event = None;
+                .map_err(|error| ProtocolError::from(EfiError::from(error)))
+                .and_then(|_| {
+                    self.services.events.close_event(event).map_err(|error| ProtocolError::from(EfiError::from(error)))
+                });
+            if let Err(error) = cleanup {
+                self.mutable
+                    .checked_lock()
+                    .map_err(|error| ProtocolError::from(EfiError::from(error)))?
+                    .recovery_event = Some(event);
+                return Err(error);
+            }
         }
-        let protocol = self.mutable.lock().protocol.take();
+        let protocol =
+            self.mutable.checked_lock().map_err(|error| ProtocolError::from(EfiError::from(error)))?.protocol.take();
         if let Some(protocol) = protocol {
             match self.services.protocols.uninstall_protocol(protocol) {
                 Ok(protocol) => drop(protocol),
                 Err((error, protocol)) => {
-                    self.mutable.lock().protocol = Some(protocol);
+                    self.mutable.checked_lock().map_err(|error| ProtocolError::from(EfiError::from(error)))?.protocol =
+                        Some(protocol);
                     return Err(error);
                 }
             }

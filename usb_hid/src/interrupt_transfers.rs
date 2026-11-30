@@ -10,7 +10,7 @@ use core::{ffi::c_void, time::Duration};
 
 use r_efi::{efi, efi::protocols::usb_io};
 
-use patina::component::service::uefi_services::timer_event::TimerType;
+use patina::{component::service::uefi_services::timer_event::TimerType, error::EfiError};
 
 use crate::{
     control_transfers,
@@ -29,7 +29,13 @@ const RECOVERY_DELAY: Duration = Duration::from_millis(100);
 pub(crate) fn recovery_timer_notify(device: &UsbHidControllerState, usb_io: &usb_io::Protocol) {
     // If the callback was unregistered while the timer was armed, do not re-submit.
     let should_recover = {
-        let state = device.mutable.lock();
+        let state = match device.mutable.checked_lock() {
+            Ok(state) => state,
+            Err(error) => {
+                log::error!("USB HID: cannot access recovery state: {error}");
+                return;
+            }
+        };
         !state.unregistering && state.report_callback.callback.is_some()
     };
     if !should_recover {
@@ -48,7 +54,7 @@ pub fn initiate_async_interrupt_input_transfers(
     usb_io: &usb_io::Protocol,
 ) -> Result<(), efi::Status> {
     let context = {
-        let mut state = device.mutable.lock();
+        let mut state = device.mutable.checked_lock().map_err(|error| efi::Status::from(EfiError::from(error)))?;
         if state.transfer_active {
             return Err(efi::Status::ALREADY_STARTED);
         }
@@ -70,7 +76,8 @@ pub fn initiate_async_interrupt_input_transfers(
         )
     };
     if status != efi::Status::SUCCESS {
-        device.mutable.lock().transfer_active = false;
+        device.mutable.checked_lock().map_err(|error| efi::Status::from(EfiError::from(error)))?.transfer_active =
+            false;
         return Err(status);
     }
 
@@ -99,7 +106,7 @@ pub fn shutdown_async_interrupt_input_transfers(
         log::warn!("USB HID: unexpected error shutting down async transfer: {status:x?}");
         return Err(status);
     }
-    device.mutable.lock().transfer_active = false;
+    device.mutable.checked_lock().map_err(|error| efi::Status::from(EfiError::from(error)))?.transfer_active = false;
 
     Ok(())
 }
@@ -129,7 +136,11 @@ fn complete_report(
     data_length: usize,
     result: u32,
 ) -> efi::Status {
-    if device.mutable.lock().unregistering {
+    let unregistering = match device.mutable.checked_lock() {
+        Ok(state) => state.unregistering,
+        Err(error) => return EfiError::from(error).into(),
+    };
+    if unregistering {
         return efi::Status::SUCCESS;
     }
 
@@ -147,7 +158,10 @@ fn complete_report(
         }
 
         // Arm the recovery timer for delayed re-submission.
-        let recovery_event = device.mutable.lock().recovery_event;
+        let recovery_event = match device.mutable.checked_lock() {
+            Ok(state) => state.recovery_event,
+            Err(error) => return EfiError::from(error).into(),
+        };
         if let Some(event) = recovery_event {
             let _ = device.services.timers.set_timer(event, TimerType::Relative(RECOVERY_DELAY));
         }
@@ -163,7 +177,10 @@ fn complete_report(
         return efi::Status::SUCCESS;
     }
 
-    let report_callback = device.mutable.lock().report_callback;
+    let report_callback = match device.mutable.checked_lock() {
+        Ok(state) => state.report_callback,
+        Err(error) => return EfiError::from(error).into(),
+    };
     if let Some(callback) = report_callback.callback {
         // SAFETY: callback was registered via HidIo protocol; data and context are valid.
         unsafe { callback(data_length as u16, data, report_callback.context) };
@@ -442,7 +459,10 @@ mod test {
 
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
-        device.with_state(|context| context.mutable.lock().report_callback.callback = Some(counting_callback));
+        device.with_state(|context| {
+            context.mutable.checked_lock().expect("test state lock must be available").report_callback.callback =
+                Some(counting_callback)
+        });
         let device_ptr = device.hid_io().cast_mut();
         let report = [0x10u8, 0x20, 0x30];
         // SAFETY: device_ptr is a valid UsbHidDevice; report is valid.
@@ -482,7 +502,8 @@ mod test {
         let device = make_device(usb_io);
         device.configure_state(|context| {
             context.services.timers = timer_services;
-            context.mutable.lock().recovery_event = Some(sentinel_event());
+            context.mutable.checked_lock().expect("test state lock must be available").recovery_event =
+                Some(sentinel_event());
         });
         device
     }
@@ -526,7 +547,15 @@ mod test {
         let mock_usb = make_mock_usb_io(efi::Status::SUCCESS, efi::Status::SUCCESS);
         let device = make_device(&mock_usb);
         // No callback registered — simulates unregister having cleared it.
-        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_none()));
+        assert!(device.with_state(|context| {
+            context
+                .mutable
+                .checked_lock()
+                .expect("test state lock must be available")
+                .report_callback
+                .callback
+                .is_none()
+        }));
         // Simulate the recovery timer firing.
         device.recover();
         // Should NOT have attempted to re-submit async transfers.
@@ -571,12 +600,20 @@ mod test {
         mock_usb.protocol.async_interrupt_transfer = submit_and_complete;
         let device = make_device(&mock_usb);
         device.with_state(|context| {
-            let mut state = context.mutable.lock();
+            let mut state = context.mutable.checked_lock().expect("test state lock must be available");
             state.report_callback.callback = Some(unregister_on_report);
             state.report_callback.context = device.wrapper().cast_mut().cast();
         });
         device.recover();
-        assert!(device.with_state(|context| context.mutable.lock().report_callback.callback.is_none()));
+        assert!(device.with_state(|context| {
+            context
+                .mutable
+                .checked_lock()
+                .expect("test state lock must be available")
+                .report_callback
+                .callback
+                .is_none()
+        }));
         assert_eq!(mock_usb.async_call_count.get(), 2);
     }
 }
