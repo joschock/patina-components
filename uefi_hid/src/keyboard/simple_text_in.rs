@@ -146,39 +146,36 @@ impl SimpleTextInFfi {
         with_keyboard(context.controller_ref, |keyboard_handler| {
             let mut state = keyboard_handler.state.lock();
             let kq = &mut state.key_queue;
-            loop {
-                if let Some(mut key_data) = kq.pop_key() {
-                    // skip partials
-                    if key_data.key.unicode_char == 0 && key_data.key.scan_code == 0 {
-                        continue;
-                    }
-                    const CONTROL_PRESSED: u32 = protocols::simple_text_input_ex::RIGHT_CONTROL_PRESSED
-                        | protocols::simple_text_input_ex::LEFT_CONTROL_PRESSED;
-                    const LOWERCASE_A: u16 = 0x0061;
-                    const LOWERCASE_Z: u16 = 0x007a;
-                    const UPPERCASE_A: u16 = 0x0041;
-                    const UPPERCASE_Z: u16 = 0x005a;
-                    if (key_data.key_state.key_shift_state & CONTROL_PRESSED) != 0 {
-                        if key_data.key.unicode_char >= LOWERCASE_A && key_data.key.unicode_char <= LOWERCASE_Z {
-                            key_data.key.unicode_char = (key_data.key.unicode_char - LOWERCASE_A) + 1;
-                        }
-                        if key_data.key.unicode_char >= UPPERCASE_A && key_data.key.unicode_char <= UPPERCASE_Z {
-                            key_data.key.unicode_char = (key_data.key.unicode_char - UPPERCASE_A) + 1;
-                        }
-                    }
-                    // SAFETY: key output pointer was null-checked at the top of this function;
-                    // write_unaligned is used to avoid any alignment requirements.
-                    unsafe { key.write_unaligned(key_data.key) }
-                    log::trace!(
-                        "simple_text_in_read_key_stroke: unicode=0x{:04X} scan=0x{:04X}",
-                        key_data.key.unicode_char,
-                        key_data.key.scan_code,
-                    );
-                    return efi::Status::SUCCESS;
-                } else {
-                    return efi::Status::NOT_READY;
+            while let Some(mut key_data) = kq.pop_key() {
+                // skip partials
+                if key_data.key.unicode_char == 0 && key_data.key.scan_code == 0 {
+                    continue;
                 }
+                const CONTROL_PRESSED: u32 = protocols::simple_text_input_ex::RIGHT_CONTROL_PRESSED
+                    | protocols::simple_text_input_ex::LEFT_CONTROL_PRESSED;
+                const LOWERCASE_A: u16 = 0x0061;
+                const LOWERCASE_Z: u16 = 0x007a;
+                const UPPERCASE_A: u16 = 0x0041;
+                const UPPERCASE_Z: u16 = 0x005a;
+                if (key_data.key_state.key_shift_state & CONTROL_PRESSED) != 0 {
+                    if key_data.key.unicode_char >= LOWERCASE_A && key_data.key.unicode_char <= LOWERCASE_Z {
+                        key_data.key.unicode_char = (key_data.key.unicode_char - LOWERCASE_A) + 1;
+                    }
+                    if key_data.key.unicode_char >= UPPERCASE_A && key_data.key.unicode_char <= UPPERCASE_Z {
+                        key_data.key.unicode_char = (key_data.key.unicode_char - UPPERCASE_A) + 1;
+                    }
+                }
+                // SAFETY: key output pointer was null-checked at the top of this function;
+                // write_unaligned is used to avoid any alignment requirements.
+                unsafe { key.write_unaligned(key_data.key) }
+                log::trace!(
+                    "simple_text_in_read_key_stroke: unicode=0x{:04X} scan=0x{:04X}",
+                    key_data.key.unicode_char,
+                    key_data.key.scan_code,
+                );
+                return efi::Status::SUCCESS;
             }
+            efi::Status::NOT_READY
         })
         .unwrap_or_else(|status| status)
     }
